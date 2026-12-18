@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, GetDlgCtrlID, GetDlgItem, GetParent, GetWindowRect, SendMessageTimeoutW,
-    IDOK, SMTO_ABORTIFHUNG, WM_COMMAND, WM_GETTEXT, WM_GETTEXTLENGTH, WM_SETTEXT,
+    EnumChildWindows, GetDlgCtrlID, GetDlgItem, GetParent, GetWindowRect, IsWindowVisible,
+    SendMessageTimeoutW, IDOK, SMTO_ABORTIFHUNG, WM_COMMAND, WM_GETTEXT, WM_GETTEXTLENGTH,
+    WM_SETTEXT,
 };
 
 use crate::explorer::get_class_name;
@@ -36,7 +37,9 @@ pub fn find_file_dialog_edit(dialog_hwnd: HWND) -> Option<HWND> {
 
     struct SearchState {
         has_shell_view: bool,
-        edit_hwnd: Option<HWND>,
+        open_edit: Option<HWND>,     // IFileOpenDialog / legacy (ID 1148 / 1152)
+        save_edit: Option<HWND>,     // IFileSaveDialog (FloatNotifySink -> ComboBox -> Edit 1001)
+        fallback_edit: Option<HWND>, // Visible Edit id=1001 not in Address Band
     }
 
     unsafe extern "system" fn enum_child(child: HWND, lparam: LPARAM) -> BOOL {
@@ -47,21 +50,47 @@ pub fn find_file_dialog_edit(dialog_hwnd: HWND) -> Option<HWND> {
             state.has_shell_view = true;
         }
 
-        if class == "Edit" && state.edit_hwnd.is_none() {
+        if class == "Edit" {
             let id = unsafe { GetDlgCtrlID(child) };
-            let parent_id = unsafe { GetParent(child) }
-                .map(|p| unsafe { GetDlgCtrlID(p) })
-                .unwrap_or(0);
-            let grand_parent_id = unsafe { GetParent(child) }
-                .and_then(|p| unsafe { GetParent(p) })
+            let parent = unsafe { GetParent(child) }.ok();
+            let grand_parent = parent.and_then(|p| unsafe { GetParent(p) }.ok());
+
+            let parent_id = parent.map(|p| unsafe { GetDlgCtrlID(p) }).unwrap_or(0);
+            let grand_parent_id = grand_parent
                 .map(|gp| unsafe { GetDlgCtrlID(gp) })
                 .unwrap_or(0);
 
-            if matches!(id, 1148 | 1152)
-                || matches!(parent_id, 1148 | 1152)
-                || matches!(grand_parent_id, 1148 | 1152)
+            // 优先级 1：IFileOpenDialog / 老式 GetOpenFileName & GetSaveFileName（ID 1148 / 1152）
+            if state.open_edit.is_none()
+                && (matches!(id, 1148 | 1152)
+                    || matches!(parent_id, 1148 | 1152)
+                    || matches!(grand_parent_id, 1148 | 1152))
             {
-                state.edit_hwnd = Some(child);
+                state.open_edit = Some(child);
+                return BOOL(1);
+            }
+
+            // 优先级 2：Win10/11 现代 IFileSaveDialog（Typora / 记事本保存 / Chrome 另存为等）
+            // 控件树为 FloatNotifySink -> ComboBox(0) -> Edit(1001, visible)
+            if state.save_edit.is_none() && unsafe { IsWindowVisible(child).as_bool() } {
+                let parent_cls = parent.map(get_class_name).unwrap_or_default();
+                let gp_cls = grand_parent.map(get_class_name).unwrap_or_default();
+                if parent_cls == "ComboBox" && gp_cls == "FloatNotifySink" {
+                    state.save_edit = Some(child);
+                    return BOOL(1);
+                }
+
+                // 优先级 3：兜底匹配可见的 Edit(1001)，排除地址栏(41477)与搜索框
+                if state.fallback_edit.is_none()
+                    && id == 1001
+                    && parent_id != 41477
+                    && grand_parent_id != 41477
+                    && parent_cls != "Address Band Root"
+                    && gp_cls != "Address Band Root"
+                    && gp_cls != "ComboBoxEx32"
+                {
+                    state.fallback_edit = Some(child);
+                }
             }
         }
 
@@ -70,7 +99,9 @@ pub fn find_file_dialog_edit(dialog_hwnd: HWND) -> Option<HWND> {
 
     let mut state = SearchState {
         has_shell_view: false,
-        edit_hwnd: None,
+        open_edit: None,
+        save_edit: None,
+        fallback_edit: None,
     };
     unsafe {
         let _ = EnumChildWindows(
@@ -81,7 +112,10 @@ pub fn find_file_dialog_edit(dialog_hwnd: HWND) -> Option<HWND> {
     }
 
     if state.has_shell_view {
-        state.edit_hwnd
+        state
+            .open_edit
+            .or(state.save_edit)
+            .or(state.fallback_edit)
     } else {
         None
     }
@@ -93,7 +127,11 @@ pub fn switch_file_dialog_dir(
     target_dir: &Path,
 ) -> Result<(), String> {
     let saved_filename = get_window_text_timeout(edit_hwnd).unwrap_or_default();
-    let dir_str = target_dir.to_string_lossy().to_string();
+    let mut dir_str = target_dir.to_string_lossy().to_string();
+    // 末尾补 `\`：确保 IFileSaveDialog（如 Typora 保存 .md）100% 当作目录跳转，绝不会误拼扩展名或误触发保存！
+    if !dir_str.ends_with('\\') {
+        dir_str.push('\\');
+    }
     set_window_text_timeout(edit_hwnd, &dir_str)?;
 
     let ok_btn = unsafe { GetDlgItem(dialog_hwnd, IDOK.0) }.unwrap_or(HWND::default());
@@ -142,7 +180,10 @@ pub fn switch_file_dialog_to_file(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
 
-    let dir_str = parent.to_string_lossy().to_string();
+    let mut dir_str = parent.to_string_lossy().to_string();
+    if !dir_str.ends_with('\\') {
+        dir_str.push('\\');
+    }
     set_window_text_timeout(edit_hwnd, &dir_str)?;
 
     let ok_btn = unsafe { GetDlgItem(dialog_hwnd, IDOK.0) }.unwrap_or(HWND::default());
