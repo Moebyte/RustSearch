@@ -81,21 +81,41 @@ impl NativeTray {
     }
 
     pub fn show_context_menu(&self, cfg: &AppConfig, service_connected: bool) -> Option<u32> {
+        let zh = cfg.language != "en";
         unsafe {
             let hmenu = CreatePopupMenu().ok()?;
 
-            append_str(hmenu, MF_STRING, CMD_OPEN_SEARCH as usize, "打开搜索 (双击 Ctrl)");
-            append_str(hmenu, MF_STRING, CMD_OPEN_SETTINGS as usize, "设置与索引状态");
+            append_str(
+                hmenu,
+                MF_STRING,
+                CMD_OPEN_SEARCH as usize,
+                if zh { "打开搜索 (双击 Ctrl)" } else { "Open Search (Double Ctrl)" },
+            );
+            append_str(
+                hmenu,
+                MF_STRING,
+                CMD_OPEN_SETTINGS as usize,
+                if zh { "设置与索引状态" } else { "Settings & Index Status" },
+            );
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
 
             if service_connected {
-                append_str(hmenu, MF_STRING, CMD_REINDEX as usize, "重新扫描 NTFS 索引");
+                append_str(
+                    hmenu,
+                    MF_STRING,
+                    CMD_REINDEX as usize,
+                    if zh { "重新扫描 NTFS 索引" } else { "Reindex NTFS Volumes" },
+                );
             } else {
                 append_str(
                     hmenu,
                     MF_STRING,
                     CMD_INSTALL_SERVICE as usize,
-                    "安装并启动 NTFS 索引服务 (需管理员)",
+                    if zh {
+                        "安装并启动 NTFS 索引服务 (需管理员)"
+                    } else {
+                        "Install & Start NTFS Index Service (Admin)"
+                    },
                 );
             }
 
@@ -104,14 +124,34 @@ impl NativeTray {
             } else {
                 MF_STRING | MF_UNCHECKED
             };
-            append_str(hmenu, autostart_flag, CMD_TOGGLE_AUTOSTART as usize, "开机自启");
+            append_str(
+                hmenu,
+                autostart_flag,
+                CMD_TOGGLE_AUTOSTART as usize,
+                if zh { "开机自启" } else { "Launch at Startup" },
+            );
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
 
-            append_str(hmenu, MF_STRING, CMD_CHECK_UPDATE as usize, "检查更新");
-            append_str(hmenu, MF_STRING, CMD_OPEN_ABOUT as usize, "关于 RustSearch");
+            append_str(
+                hmenu,
+                MF_STRING,
+                CMD_CHECK_UPDATE as usize,
+                if zh { "检查更新" } else { "Check for Updates" },
+            );
+            append_str(
+                hmenu,
+                MF_STRING,
+                CMD_OPEN_ABOUT as usize,
+                if zh { "关于 RustSearch" } else { "About RustSearch" },
+            );
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
 
-            append_str(hmenu, MF_STRING, CMD_QUIT as usize, "退出 RustSearch");
+            append_str(
+                hmenu,
+                MF_STRING,
+                CMD_QUIT as usize,
+                if zh { "退出 RustSearch" } else { "Quit RustSearch" },
+            );
 
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);

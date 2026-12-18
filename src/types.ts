@@ -15,11 +15,20 @@ export interface FavoriteItem {
   isDir: boolean;
 }
 
+export interface CustomCommand {
+  keyword: string;
+  name: string;
+  program: string;
+  args: string;
+}
+
 export interface AppConfig {
+  language: "zh" | "en";
   theme: "system" | "light" | "dark";
   autoStart: boolean;
   doubleCtrlEnabled: boolean;
   doubleCtrlMs: number;
+  searchKeepAliveSecs: number;
   dialogDockEnabled: boolean;
   quickSwitchAutoFollow: boolean;
   clipboardAutoJump: boolean;
@@ -27,7 +36,9 @@ export interface AppConfig {
   terminalCtrlG: boolean;
   maxResults: number;
   excludePatterns: string[];
+  extraWatchDirs: string[];
   webSearches: WebSearchRule[];
+  customCommands: CustomCommand[];
   favorites: FavoriteItem[];
   updateRepo: string;
 }
@@ -49,8 +60,10 @@ export interface ServiceStatus {
   ready: boolean;
   scanning: boolean;
   totalEntries: number;
+  extraEntries: number;
   volumes: VolumeStat[];
   lastScanMs: number;
+  loadedFromSnapshot: boolean;
 }
 
 export interface ServiceOverview {
@@ -73,7 +86,7 @@ export interface LaunchContext {
 
 export interface SearchResultItem {
   id: string;
-  kind: "calc" | "web" | "cmd" | "app" | "dir" | "file";
+  kind: "calc" | "web" | "cmd" | "custom" | "app" | "dir" | "file";
   name: string;
   subtitle: string;
   path: string;
@@ -98,4 +111,19 @@ export interface FileMetaInfo {
   extension: string;
   isFavorite: boolean;
   isExecutable: boolean;
+}
+
+export interface DirPreviewEntry {
+  name: string;
+  isDir: boolean;
+}
+
+export interface FilePreview {
+  kind: "image" | "text" | "dir" | "unsupported";
+  title: string;
+  subtitle: string;
+  dataUrl: string | null;
+  text: string | null;
+  truncated: boolean;
+  dirEntries: DirPreviewEntry[];
 }

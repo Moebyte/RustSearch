@@ -114,7 +114,7 @@ impl DockState {
                     let is_first = !has_clip && idx == 0;
                     list.push(DockEntry {
                         title: if t.is_active_tab {
-                            format!("{} (Explorer)", t.folder_name())
+                            format!("{} ({})", t.folder_name(), t.app_label)
                         } else {
                             format!("{} (后台标签)", t.folder_name())
                         },
@@ -367,6 +367,37 @@ pub fn hide() {
     if !bar_hwnd.0.is_null() {
         unsafe {
             let _ = ShowWindow(bar_hwnd, SW_HIDE);
+        }
+    }
+}
+
+/// 响应系统 WM_SETTINGCHANGE 主题切换，立即刷新原生浮窗的浅色/深色配色。
+pub fn refresh_theme(theme_pref: &str) {
+    let sys = theme::get_system_theme();
+    let is_dark = theme_pref == "dark" || (theme_pref == "system" && sys.is_dark);
+    let (bar_hwnd, visible) = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        st.is_dark = is_dark;
+        (st.hwnd, st.visible)
+    });
+    if !bar_hwnd.0.is_null() {
+        let border = if is_dark {
+            rgb(66, 70, 82)
+        } else {
+            rgb(208, 213, 224)
+        };
+        let _ = unsafe {
+            DwmSetWindowAttribute(
+                bar_hwnd,
+                DWMWA_BORDER_COLOR,
+                &border as *const _ as *const _,
+                std::mem::size_of_val(&border) as u32,
+            )
+        };
+        if visible {
+            unsafe {
+                let _ = InvalidateRect(bar_hwnd, None, false);
+            }
         }
     }
 }

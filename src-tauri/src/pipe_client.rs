@@ -104,3 +104,12 @@ pub fn trigger_reindex() -> Result<(), String> {
         Err(resp.error.unwrap_or_else(|| "Reindex failed".into()))
     }
 }
+
+pub fn set_watch_dirs(dirs: Vec<String>) -> Result<(), String> {
+    let resp = call_service(&PipeRequest::SetWatchDirs(dirs))?;
+    if resp.ok {
+        Ok(())
+    } else {
+        Err(resp.error.unwrap_or_else(|| "SetWatchDirs failed".into()))
+    }
+}

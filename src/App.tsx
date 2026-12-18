@@ -5,10 +5,12 @@ import { SettingsView } from "./components/SettingsView";
 import type { AppConfig, LaunchContext, SystemTheme } from "./types";
 
 const DEFAULT_CONFIG: AppConfig = {
+  language: "zh",
   theme: "system",
   autoStart: false,
   doubleCtrlEnabled: true,
   doubleCtrlMs: 380,
+  searchKeepAliveSecs: 180,
   dialogDockEnabled: true,
   quickSwitchAutoFollow: true,
   clipboardAutoJump: true,
@@ -16,7 +18,9 @@ const DEFAULT_CONFIG: AppConfig = {
   terminalCtrlG: true,
   maxResults: 24,
   excludePatterns: ["\\$recycle.bin\\", "\\windows\\winsxs\\"],
+  extraWatchDirs: [],
   webSearches: [],
+  customCommands: [],
   favorites: [],
   updateRepo: "Moebyte/RustSearch",
 };
@@ -71,7 +75,9 @@ export const App: React.FC = () => {
     <SearchView
       dark={isDark}
       accentColor={sysTheme.accentColor}
+      language={config.language}
       context={context}
+      onContextUpdate={setContext}
     />
   );
 };

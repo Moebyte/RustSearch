@@ -6,10 +6,14 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
+    VIRTUAL_KEY, VK_D, VK_MENU, VK_RETURN,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, GetDlgCtrlID, GetDlgItem, GetParent, GetWindowRect, IsWindowVisible,
-    SendMessageTimeoutW, IDOK, SMTO_ABORTIFHUNG, WM_COMMAND, WM_GETTEXT, WM_GETTEXTLENGTH,
-    WM_SETTEXT,
+    SendMessageTimeoutW, SetForegroundWindow, IDOK, SMTO_ABORTIFHUNG, WM_COMMAND, WM_GETTEXT,
+    WM_GETTEXTLENGTH, WM_SETTEXT,
 };
 
 use crate::explorer::get_class_name;
@@ -132,7 +136,10 @@ pub fn switch_file_dialog_dir(
     if !dir_str.ends_with('\\') {
         dir_str.push('\\');
     }
-    set_window_text_timeout(edit_hwnd, &dir_str)?;
+    if set_window_text_timeout(edit_hwnd, &dir_str).is_err() {
+        // 兜底：部分非标准魔改对话框走 Alt+D 地址栏输入路径导航
+        return fallback_address_bar_navigate(dialog_hwnd, &dir_str);
+    }
 
     let ok_btn = unsafe { GetDlgItem(dialog_hwnd, IDOK.0) }.unwrap_or(HWND::default());
     let mut _res = 0usize;
@@ -148,7 +155,7 @@ pub fn switch_file_dialog_dir(
         )
     };
     if sent.0 == 0 {
-        return Err("WM_COMMAND(IDOK) 发送失败或超时".into());
+        return fallback_address_bar_navigate(dialog_hwnd, &dir_str);
     }
 
     if !saved_filename.is_empty() {
@@ -184,7 +191,10 @@ pub fn switch_file_dialog_to_file(
     if !dir_str.ends_with('\\') {
         dir_str.push('\\');
     }
-    set_window_text_timeout(edit_hwnd, &dir_str)?;
+    if set_window_text_timeout(edit_hwnd, &dir_str).is_err() {
+        // 兜底：部分非标准魔改对话框走 Alt+D 地址栏输入路径导航
+        return fallback_address_bar_navigate(dialog_hwnd, &dir_str);
+    }
 
     let ok_btn = unsafe { GetDlgItem(dialog_hwnd, IDOK.0) }.unwrap_or(HWND::default());
     let mut _res = 0usize;
@@ -200,7 +210,7 @@ pub fn switch_file_dialog_to_file(
         )
     };
     if sent.0 == 0 {
-        return Err("WM_COMMAND(IDOK) 发送失败或超时".into());
+        return fallback_address_bar_navigate(dialog_hwnd, &dir_str);
     }
 
     if !file_name.is_empty() {
@@ -276,6 +286,108 @@ fn set_window_text_timeout(hwnd: HWND, text: &str) -> Result<(), String> {
     };
     if ok.0 == 0 {
         return Err("WM_SETTEXT failed (target window may be elevated)".into());
+    }
+    Ok(())
+}
+
+/// 兜底方案：向对话框发送 Alt+D 聚焦地址栏，再输入目录路径回车（不干扰文件名框与剪贴板）。
+fn fallback_address_bar_navigate(dialog_hwnd: HWND, dir_str: &str) -> Result<(), String> {
+    unsafe {
+        let _ = SetForegroundWindow(dialog_hwnd);
+    }
+    thread::sleep(Duration::from_millis(40));
+
+    let alt_d = [
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_MENU,
+                    ..Default::default()
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_D,
+                    ..Default::default()
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_D,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    ..Default::default()
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_MENU,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    ..Default::default()
+                },
+            },
+        },
+    ];
+    unsafe {
+        let _ = SendInput(&alt_d, std::mem::size_of::<INPUT>() as i32);
+    }
+    thread::sleep(Duration::from_millis(60));
+
+    let mut inputs = Vec::with_capacity(dir_str.len() * 2 + 2);
+    for u in dir_str.encode_utf16() {
+        inputs.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(0),
+                    wScan: u,
+                    dwFlags: KEYEVENTF_UNICODE,
+                    ..Default::default()
+                },
+            },
+        });
+        inputs.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(0),
+                    wScan: u,
+                    dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                    ..Default::default()
+                },
+            },
+        });
+    }
+    inputs.push(INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VK_RETURN,
+                ..Default::default()
+            },
+        },
+    });
+    inputs.push(INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VK_RETURN,
+                dwFlags: KEYEVENTF_KEYUP,
+                ..Default::default()
+            },
+        },
+    });
+    unsafe {
+        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
     }
     Ok(())
 }

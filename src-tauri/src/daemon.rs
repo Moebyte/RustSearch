@@ -6,9 +6,11 @@
 //! - Native Shell Icon Cache, Web Search Keywords, System Commands, File Actions (CF_HDROP, Recycle, Properties, RunAs, Open Terminal)
 
 use std::collections::HashSet;
+use std::io::Write;
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -38,7 +40,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MF_SEPARATOR, MF_STRING, MSG, OBJID_WINDOW, SW_RESTORE, TPM_LEFTALIGN, TPM_RETURNCMD,
     TPM_RIGHTBUTTON, TPM_TOPALIGN, WINDOW_EX_STYLE, WINDOW_STYLE, WINEVENT_OUTOFCONTEXT,
     WINEVENT_SKIPOWNPROCESS, WM_APP, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
-    WNDCLASSW,
+    WM_SETTINGCHANGE, WNDCLASSW,
 };
 
 use crate::actions;
@@ -103,6 +105,7 @@ struct SharedCore {
     icons: IconCache,
     daemon_hwnd: AtomicU64,
     search_child: Mutex<Option<Child>>,
+    search_wake_port: AtomicU16,
     settings_child: Mutex<Option<Child>>,
     ipc_port: u16,
     ipc_token: String,
@@ -120,21 +123,31 @@ impl SharedCore {
         let mut guard = self.search_child.lock();
         if let Some(ref mut child) = *guard {
             if let Ok(None) = child.try_wait() {
-                if dialog_target.is_none() {
+                // 优先通过智能休眠唤醒通道 <16ms 瞬开已保活的搜索窗
+                let wake_port = self.search_wake_port.load(Ordering::SeqCst);
+                if wake_port != 0 {
                     unsafe {
-                        if let Ok(hwnd) = FindWindowW(None, w!("RustSearch")) {
-                            if !hwnd.is_invalid() {
-                                let _ = ShowWindow(hwnd, SW_RESTORE);
-                                let _ = SetForegroundWindow(hwnd);
-                                return;
-                            }
-                        }
+                        let _ = AllowSetForegroundWindow(ASFW_ANY);
+                    }
+                    let payload = serde_json::json!({
+                        "dialogHwnd": dialog_target.map(|(d, _)| d.0 as isize),
+                        "editHwnd": dialog_target.map(|(_, e)| e.0 as isize),
+                    })
+                    .to_string();
+                    if let Ok(mut stream) = TcpStream::connect_timeout(
+                        &([127, 0, 0, 1], wake_port).into(),
+                        Duration::from_millis(120),
+                    ) {
+                        let _ = stream.write_all(format!("{payload}\n").as_bytes());
+                        let _ = stream.flush();
+                        return;
                     }
                 }
                 let _ = child.kill();
             }
         }
         *guard = None;
+        self.search_wake_port.store(0, Ordering::SeqCst);
 
         if let Ok(exe) = std::env::current_exe() {
             unsafe {
@@ -244,6 +257,7 @@ pub fn run_daemon() {
     })
     .unwrap_or(0);
 
+    let initial_watch_dirs = initial_config.extra_watch_dirs.clone();
     let core = Arc::new(SharedCore {
         dock_enabled: AtomicBool::new(initial_config.dialog_dock_enabled),
         quick_switch_auto_follow: AtomicBool::new(initial_config.quick_switch_auto_follow),
@@ -255,10 +269,17 @@ pub fn run_daemon() {
         icons: IconCache::new(),
         daemon_hwnd: AtomicU64::new(0),
         search_child: Mutex::new(None),
+        search_wake_port: AtomicU16::new(0),
         settings_child: Mutex::new(None),
         ipc_port,
         ipc_token: token,
     });
+    if !initial_watch_dirs.is_empty() {
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(800));
+            let _ = pipe_client::set_watch_dirs(initial_watch_dirs);
+        });
+    }
     *core_holder.lock() = Some(Arc::clone(&core));
     let _ = GLOBAL_CORE.set(Arc::clone(&core));
 
@@ -586,6 +607,11 @@ unsafe extern "system" fn daemon_wnd_proc(
             show_dialog_quick_menu(hwnd, &data.core);
             LRESULT(0)
         }
+        WM_SETTINGCHANGE => {
+            let theme_pref = data.core.config.read().theme.clone();
+            dock_bar::refresh_theme(&theme_pref);
+            LRESULT(0)
+        }
         WM_OPEN_SETTINGS_MSG => {
             data.core.open_settings_ui(None, false);
             LRESULT(0)
@@ -799,7 +825,13 @@ fn handle_ipc_command(
                 .store(next.clipboard_auto_jump, Ordering::Relaxed);
             core.terminal_ctrl_g
                 .store(next.terminal_ctrl_g, Ordering::Relaxed);
+            let watch_dirs = next.extra_watch_dirs.clone();
+            let theme_pref = next.theme.clone();
             *core.config.write() = next.clone();
+            dock_bar::refresh_theme(&theme_pref);
+            thread::spawn(move || {
+                let _ = pipe_client::set_watch_dirs(watch_dirs);
+            });
             serde_json::to_value(next).map_err(|e| e.to_string())
         }
         IpcCommand::GetRuntimeInfo => {
@@ -843,6 +875,14 @@ fn handle_ipc_command(
             let meta = actions::get_file_meta(&path, &cfg);
             serde_json::to_value(meta).map_err(|e| e.to_string())
         }
+        IpcCommand::GetFilePreview(path) => {
+            let preview = actions::get_file_preview(&path);
+            serde_json::to_value(preview).map_err(|e| e.to_string())
+        }
+        IpcCommand::RegisterSearchWake(port) => {
+            core.search_wake_port.store(port, Ordering::SeqCst);
+            Ok(serde_json::Value::Null)
+        }
         IpcCommand::ExecuteAction {
             action,
             path,
@@ -864,6 +904,9 @@ fn handle_ipc_command(
                 }
                 "open_terminal" => {
                     actions::open_terminal_in_dir(&path, is_dir)?;
+                }
+                "open_vscode" => {
+                    actions::open_in_vscode(&path)?;
                 }
                 "copy_path" => {
                     actions::copy_text_to_clipboard(&path)?;
@@ -914,6 +957,10 @@ fn handle_ipc_command(
                 if actions::execute_system_command(&path)? {
                     post_open_settings(core);
                 }
+                return Ok(serde_json::Value::Null);
+            }
+            if kind == "custom" {
+                actions::execute_custom_command(&path)?;
                 return Ok(serde_json::Value::Null);
             }
 
@@ -1028,6 +1075,9 @@ fn execute_unified_search(
         }
         for cmd in actions::match_system_commands(trimmed) {
             items.push(cmd);
+        }
+        for custom in actions::match_custom_commands(trimmed, &cfg.custom_commands) {
+            items.push(custom);
         }
         // `a:` 或普通查询时搜索开始菜单应用
         let app_q = trimmed

@@ -52,8 +52,10 @@ pub enum IpcCommand {
     },
     CopyText(String),
     GetFileMeta(String),
+    GetFilePreview(String),
+    RegisterSearchWake(u16),
     ExecuteAction {
-        action: String, // "open" | "run_as_admin" | "reveal" | "open_terminal" | "copy_path" | "copy_name" | "copy_file" | "properties" | "toggle_favorite" | "recycle"
+        action: String, // "open" | "run_as_admin" | "reveal" | "open_terminal" | "open_vscode" | "copy_path" | "copy_name" | "copy_file" | "properties" | "toggle_favorite" | "recycle"
         path: String,
         is_dir: bool,
     },

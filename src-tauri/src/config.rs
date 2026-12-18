@@ -19,12 +19,23 @@ pub struct FavoriteItem {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomCommand {
+    pub keyword: String,
+    pub name: String,
+    pub program: String,
+    pub args: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppConfig {
-    pub theme: String, // "system" | "light" | "dark"
+    pub language: String, // "zh" | "en"
+    pub theme: String,    // "system" | "light" | "dark"
     pub auto_start: bool,
     pub double_ctrl_enabled: bool,
     pub double_ctrl_ms: u32,
+    pub search_keep_alive_secs: u32, // 0 = 立即退出释放内存; 180 = 3分钟休眠保活(<16ms瞬开)
     pub dialog_dock_enabled: bool,
     pub quick_switch_auto_follow: bool,
     pub clipboard_auto_jump: bool,
@@ -32,7 +43,9 @@ pub struct AppConfig {
     pub terminal_ctrl_g: bool,
     pub max_results: usize,
     pub exclude_patterns: Vec<String>,
+    pub extra_watch_dirs: Vec<String>,
     pub web_searches: Vec<WebSearchRule>,
+    pub custom_commands: Vec<CustomCommand>,
     pub favorites: Vec<FavoriteItem>,
     pub update_repo: String,
 }
@@ -80,10 +93,12 @@ pub fn default_web_searches() -> Vec<WebSearchRule> {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            language: "zh".to_string(),
             theme: "system".to_string(),
             auto_start: false,
             double_ctrl_enabled: true,
             double_ctrl_ms: 380,
+            search_keep_alive_secs: 180,
             dialog_dock_enabled: true,
             quick_switch_auto_follow: true,
             clipboard_auto_jump: true,
@@ -94,7 +109,9 @@ impl Default for AppConfig {
                 "\\$recycle.bin\\".to_string(),
                 "\\windows\\winsxs\\".to_string(),
             ],
+            extra_watch_dirs: Vec::new(),
             web_searches: default_web_searches(),
+            custom_commands: Vec::new(),
             favorites: Vec::new(),
             update_repo: "Moebyte/RustSearch".to_string(),
         }
@@ -131,10 +148,14 @@ impl AppConfig {
     }
 
     pub fn sanitize(&mut self) {
+        if !matches!(self.language.as_str(), "zh" | "en") {
+            self.language = "zh".to_string();
+        }
         if !matches!(self.theme.as_str(), "system" | "light" | "dark") {
             self.theme = "system".to_string();
         }
         self.double_ctrl_ms = self.double_ctrl_ms.clamp(180, 700);
+        self.search_keep_alive_secs = self.search_keep_alive_secs.min(1800);
         self.max_results = self.max_results.clamp(8, 60);
         if self.web_searches.is_empty() {
             self.web_searches = default_web_searches();

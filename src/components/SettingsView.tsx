@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import {
   CheckCircle2,
   Folder,
+  FolderPlus,
   Globe,
   HardDrive,
   Info,
@@ -12,10 +13,13 @@ import {
   ShieldCheck,
   Sliders,
   Star,
+  Terminal,
   Trash2,
 } from "lucide-react";
+import { getText } from "../i18n";
 import type {
   AppConfig,
+  CustomCommand,
   RuntimeInfo,
   ServiceOverview,
   WebSearchRule,
@@ -65,32 +69,41 @@ export const SettingsView: React.FC<Props> = ({
   autoCheckUpdate = false,
   onConfigChange,
 }) => {
-  const resolveTab = (t?: string | null): NavTab => {
-    if (t === "service" || t === "web" || t === "favorites" || t === "about") {
-      return t;
+  const t = getText(config.language);
+  const zh = config.language !== "en";
+
+  const resolveTab = (v?: string | null): NavTab => {
+    if (v === "service" || v === "web" || v === "favorites" || v === "about") {
+      return v;
     }
     return "general";
   };
-  const [tab, setTab] = useState<NavTab>(resolveTab(initialTab));
 
-  useEffect(() => {
-    if (initialTab) {
-      setTab(resolveTab(initialTab));
-    }
-  }, [initialTab]);
+  const [tab, setTab] = useState<NavTab>(resolveTab(initialTab));
   const [svc, setSvc] = useState<ServiceOverview | null>(null);
   const [runtime, setRuntime] = useState<RuntimeInfo | null>(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [excludeText, setExcludeText] = useState(config.excludePatterns.join("\n"));
+  const [watchDirDraft, setWatchDirDraft] = useState("");
 
   // New Web Search rule draft
   const [newKw, setNewKw] = useState("");
   const [newWebName, setNewWebName] = useState("");
   const [newUrl, setNewUrl] = useState("");
 
+  // New Custom Command draft
+  const [cmdKw, setCmdKw] = useState("");
+  const [cmdName, setCmdName] = useState("");
+  const [cmdProg, setCmdProg] = useState("");
+  const [cmdArgs, setCmdArgs] = useState("");
+
   // New Favorite draft
   const [newFavPath, setNewFavPath] = useState("");
+
+  useEffect(() => {
+    if (initialTab) setTab(resolveTab(initialTab));
+  }, [initialTab]);
 
   const refreshService = async () => {
     try {
@@ -120,19 +133,19 @@ export const SettingsView: React.FC<Props> = ({
       const saved = await invoke<AppConfig>("save_config", { newConfig: next });
       onConfigChange(saved);
     } catch (e) {
-      setNotice(`保存设置失败: ${String(e)}`);
+      setNotice(`Save failed: ${String(e)}`);
     }
   };
 
   const handleInstallService = async () => {
     setBusy(true);
-    setNotice("正在请求 UAC 安装并启动 RustSearchService...");
+    setNotice(zh ? "正在请求 UAC 安装并启动 RustSearchService..." : "Requesting UAC to install RustSearchService...");
     try {
       await invoke("install_service");
       setTimeout(() => {
         refreshService();
         setBusy(false);
-        setNotice("服务安装指令已发送，正在建立全盘 NTFS 索引...");
+        setNotice(zh ? "服务安装指令已发送，正在建立全盘 NTFS 索引..." : "Service install triggered.");
       }, 1500);
     } catch (e) {
       setBusy(false);
@@ -142,13 +155,12 @@ export const SettingsView: React.FC<Props> = ({
 
   const handleUninstallService = async () => {
     setBusy(true);
-    setNotice("正在请求 UAC 卸载 RustSearchService...");
     try {
       await invoke("uninstall_service");
       setTimeout(() => {
         refreshService();
         setBusy(false);
-        setNotice("服务已卸载。");
+        setNotice(zh ? "服务已卸载。" : "Service uninstalled.");
       }, 1200);
     } catch (e) {
       setBusy(false);
@@ -160,7 +172,7 @@ export const SettingsView: React.FC<Props> = ({
     setBusy(true);
     try {
       await invoke("trigger_reindex");
-      setNotice("已触发全盘 NTFS MFT 重新扫描");
+      setNotice(zh ? "已触发全盘 NTFS MFT 与自定义目录重新扫描" : "Full reindex triggered.");
       setTimeout(() => {
         refreshService();
         setBusy(false);
@@ -171,12 +183,21 @@ export const SettingsView: React.FC<Props> = ({
     }
   };
 
+  const handleAddWatchDir = () => {
+    const p = watchDirDraft.trim().replace(/^"|"$/g, "");
+    if (!p) return;
+    const next = Array.from(new Set([...config.extraWatchDirs, p]));
+    void updateConfig({ extraWatchDirs: next });
+    setWatchDirDraft("");
+    setNotice(zh ? `已添加监视目录：${p}` : `Added watch folder: ${p}`);
+  };
+
   const handleAddWebRule = () => {
     const kw = newKw.trim().toLowerCase();
     const name = newWebName.trim() || kw;
     const url = newUrl.trim();
     if (!kw || !url.includes("{query}")) {
-      setNotice("请输入关键字以及包含 {query} 占位符的 URL 模板");
+      setNotice(zh ? "请输入关键字以及包含 {query} 占位符的 URL 模板" : "Keyword and URL with {query} required.");
       return;
     }
     const next: WebSearchRule[] = [
@@ -187,7 +208,29 @@ export const SettingsView: React.FC<Props> = ({
     setNewKw("");
     setNewWebName("");
     setNewUrl("");
-    setNotice(`已添加网页搜索关键字 "${kw}"`);
+  };
+
+  const handleAddCustomCmd = () => {
+    const kw = cmdKw.trim().toLowerCase();
+    const prog = cmdProg.trim();
+    if (!kw || !prog) {
+      setNotice(zh ? "请输入触发关键字和程序路径" : "Keyword and program path required.");
+      return;
+    }
+    const next: CustomCommand[] = [
+      ...config.customCommands.filter((c) => c.keyword !== kw),
+      {
+        keyword: kw,
+        name: cmdName.trim() || kw,
+        program: prog,
+        args: cmdArgs.trim(),
+      },
+    ];
+    void updateConfig({ customCommands: next });
+    setCmdKw("");
+    setCmdName("");
+    setCmdProg("");
+    setCmdArgs("");
   };
 
   const handleAddFavorite = () => {
@@ -207,21 +250,21 @@ export const SettingsView: React.FC<Props> = ({
     : "bg-white/85 border-black/8 shadow-xs";
 
   const navItems: { id: NavTab; label: string; icon: React.ReactNode; badge?: string }[] = [
-    { id: "general", label: "常规与快捷键", icon: <Sliders className="w-4 h-4" /> },
+    { id: "general", label: t.nav.general, icon: <Sliders className="w-4 h-4" /> },
     {
       id: "service",
-      label: "NTFS 索引服务",
+      label: t.nav.service,
       icon: <Server className="w-4 h-4" />,
-      badge: svc?.pipeConnected ? "运行中" : "未启动",
+      badge: svc?.pipeConnected ? t.nav.running : t.nav.stopped,
     },
-    { id: "web", label: "网页搜索关键字", icon: <Globe className="w-4 h-4" /> },
+    { id: "web", label: t.nav.web, icon: <Globe className="w-4 h-4" /> },
     {
       id: "favorites",
-      label: "收藏夹",
+      label: t.nav.favorites,
       icon: <Star className="w-4 h-4" />,
       badge: config.favorites.length > 0 ? String(config.favorites.length) : undefined,
     },
-    { id: "about", label: "关于与更新", icon: <Info className="w-4 h-4" /> },
+    { id: "about", label: t.nav.about, icon: <Info className="w-4 h-4" /> },
   ];
 
   return (
@@ -235,9 +278,7 @@ export const SettingsView: React.FC<Props> = ({
       {/* Win11 NavigationView Sidebar */}
       <aside
         className={`w-56 shrink-0 flex flex-col p-3 border-r ${
-          dark
-            ? "border-white/10 bg-black/20"
-            : "border-black/6 bg-white/50"
+          dark ? "border-white/10 bg-black/20" : "border-black/6 bg-white/50"
         }`}
       >
         <div className="flex items-center gap-2.5 px-2.5 py-2 mb-3">
@@ -245,7 +286,7 @@ export const SettingsView: React.FC<Props> = ({
           <div className="min-w-0">
             <RustSearchWordmark className="text-base block leading-tight" />
             <span className={`text-[11px] ${dark ? "text-zinc-400" : "text-zinc-500"}`}>
-              v{runtime?.version || "0.1.0"}
+              v{runtime?.version || "0.2.0"}
             </span>
           </div>
         </div>
@@ -279,9 +320,9 @@ export const SettingsView: React.FC<Props> = ({
                 {item.badge && (
                   <span
                     className={`px-1.5 py-0.5 rounded-md text-[10px] font-semibold ${
-                      item.badge === "运行中"
+                      item.badge === t.nav.running
                         ? "bg-emerald-500/15 text-emerald-500"
-                        : item.badge === "未启动"
+                        : item.badge === t.nav.stopped
                         ? "bg-amber-500/15 text-amber-500"
                         : dark
                         ? "bg-white/10 text-zinc-300"
@@ -301,7 +342,7 @@ export const SettingsView: React.FC<Props> = ({
             dark ? "bg-white/5 text-zinc-400" : "bg-black/4 text-zinc-500"
           }`}
         >
-          空闲时关闭本窗口即释放 100% WebView2 内存，托盘仅占 ~10 MB。
+          {t.nav.memNote}
         </div>
       </aside>
 
@@ -323,14 +364,18 @@ export const SettingsView: React.FC<Props> = ({
 
           {tab === "general" && (
             <>
-              <h2 className="text-lg font-bold">常规与快捷键</h2>
+              <h2 className="text-lg font-bold">{t.nav.general}</h2>
 
               <section className={`rounded-2xl border p-5 space-y-4 backdrop-blur-md ${cardClass}`}>
                 <div className="flex items-center justify-between gap-4">
                   <div>
-                    <div className="text-sm font-medium">双击 Ctrl 呼出全局搜索框</div>
+                    <div className="text-sm font-medium">
+                      {zh ? "双击 Ctrl 呼出全局搜索框" : "Double-Tap Ctrl to Open Launcher"}
+                    </div>
                     <div className={`text-xs mt-0.5 ${dark ? "text-zinc-400" : "text-zinc-500"}`}>
-                      自动过滤长按与 Ctrl+C/V 组合键，原生支持搜狗/微软拼音打中英文
+                      {zh
+                        ? "原生支持搜狗/微软拼音中文、全拼、多音字与 Tab 快速预览"
+                        : "Ignores Ctrl+C/V combos; supports Tab Quick Look & full IME"}
                     </div>
                   </div>
                   <FluentToggle
@@ -341,10 +386,10 @@ export const SettingsView: React.FC<Props> = ({
                 </div>
 
                 <div className="flex items-center justify-between gap-4">
-                  <div>
-                    <div className="text-sm font-medium">
-                      双击 Ctrl 间隔：{config.doubleCtrlMs} ms
-                    </div>
+                  <div className="text-sm font-medium">
+                    {zh
+                      ? `双击 Ctrl 间隔：${config.doubleCtrlMs} ms`
+                      : `Double-Ctrl Window: ${config.doubleCtrlMs} ms`}
                   </div>
                   <input
                     type="range"
@@ -357,13 +402,58 @@ export const SettingsView: React.FC<Props> = ({
                   />
                 </div>
 
+                {/* Smart Keep-Alive Policy */}
+                <div className="flex items-center justify-between gap-4">
+                  <div>
+                    <div className="text-sm font-medium">
+                      {zh ? "搜索窗内存策略（智能休眠）" : "Search UI Memory Mode"}
+                    </div>
+                    <div className={`text-xs mt-0.5 ${dark ? "text-zinc-400" : "text-zinc-500"}`}>
+                      {zh
+                        ? "休眠保活期内再次双击 Ctrl <16ms 瞬开；超时后自动退出释放 100% WebView2 内存"
+                        : "Keep warm briefly for <16ms instant reopen, then exit to 0 MB WebView2"}
+                    </div>
+                  </div>
+                  <div className={`flex p-1 rounded-xl shrink-0 ${dark ? "bg-black/30" : "bg-black/5"}`}>
+                    {[
+                      { secs: 0, label: zh ? "立即释放" : "0s" },
+                      { secs: 180, label: zh ? "3分钟" : "3m" },
+                      { secs: 300, label: zh ? "5分钟" : "5m" },
+                    ].map((opt) => (
+                      <button
+                        key={opt.secs}
+                        type="button"
+                        onClick={() => updateConfig({ searchKeepAliveSecs: opt.secs })}
+                        style={
+                          config.searchKeepAliveSecs === opt.secs
+                            ? { backgroundColor: accentColor }
+                            : undefined
+                        }
+                        className={`px-2.5 py-1 rounded-lg text-xs font-medium cursor-pointer transition ${
+                          config.searchKeepAliveSecs === opt.secs
+                            ? "text-white shadow-2xs"
+                            : dark
+                            ? "text-zinc-300 hover:text-white"
+                            : "text-zinc-600 hover:text-zinc-900"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
                 <div className={`h-px ${dark ? "bg-white/8" : "bg-black/6"}`} />
 
                 <div className="flex items-center justify-between gap-4">
                   <div>
-                    <div className="text-sm font-medium">文件打开/保存对话框底部跟随浮窗</div>
+                    <div className="text-sm font-medium">
+                      {zh ? "文件对话框底部跟随浮窗" : "File Dialog Bottom Dock Bar"}
+                    </div>
                     <div className={`text-xs mt-0.5 ${dark ? "text-zinc-400" : "text-zinc-500"}`}>
-                      支持资源管理器标签、收藏夹、最近目录切换，以及 Ctrl+G 瞬切 / Ctrl+F 全盘直达
+                      {zh
+                        ? "兼容资源管理器 / Total Commander / Directory Opus，支持 Ctrl+G 瞬切与 Ctrl+F 搜全盘"
+                        : "Zero-WebView2 native bar supporting Explorer, Total Commander & DOpus"}
                     </div>
                   </div>
                   <FluentToggle
@@ -375,9 +465,13 @@ export const SettingsView: React.FC<Props> = ({
 
                 <div className="flex items-center justify-between gap-4">
                   <div>
-                    <div className="text-sm font-medium">Quick Switch：点资源管理器自动跳转文件框</div>
+                    <div className="text-sm font-medium">
+                      {zh ? "Quick Switch：点资源管理器自动跳转文件框" : "Quick Switch Auto-Follow"}
+                    </div>
                     <div className={`text-xs mt-0.5 ${dark ? "text-zinc-400" : "text-zinc-500"}`}>
-                      保存/打开框激活时，鼠标点一下任意资源管理器窗口即自动跳转并切回（2 秒内再点可自由进子目录）
+                      {zh
+                        ? "保存/打开框激活时点击资源管理器窗口即自动跳转并切回（2 秒内再点可进子目录）"
+                        : "Click any file manager window while a dialog is open to jump automatically"}
                     </div>
                   </div>
                   <FluentToggle
@@ -389,9 +483,13 @@ export const SettingsView: React.FC<Props> = ({
 
                 <div className="flex items-center justify-between gap-4">
                   <div>
-                    <div className="text-sm font-medium">剪贴板路径自动跳转</div>
+                    <div className="text-sm font-medium">
+                      {zh ? "剪贴板路径自动跳转" : "Clipboard Path Auto-Jump"}
+                    </div>
                     <div className={`text-xs mt-0.5 ${dark ? "text-zinc-400" : "text-zinc-500"}`}>
-                      剪贴板里正好复制了有效本地路径时，打开保存/打开对话框自动跳转到该目录，并置顶显示在浮窗与中键菜单
+                      {zh
+                        ? "剪贴板包含有效本地路径时，打开保存/打开对话框自动跳转到该目录"
+                        : "Auto-jump dialog to valid local path copied in clipboard"}
                     </div>
                   </div>
                   <FluentToggle
@@ -403,9 +501,13 @@ export const SettingsView: React.FC<Props> = ({
 
                 <div className="flex items-center justify-between gap-4">
                   <div>
-                    <div className="text-sm font-medium">文件对话框内鼠标中键弹出快捷菜单</div>
+                    <div className="text-sm font-medium">
+                      {zh ? "文件对话框鼠标中键快捷菜单" : "Dialog Middle-Click Quick Menu"}
+                    </div>
                     <div className={`text-xs mt-0.5 ${dark ? "text-zinc-400" : "text-zinc-500"}`}>
-                      在打开/保存对话框任意位置按鼠标中键，弹出当前文件夹、收藏夹与最近目录菜单一键跳转
+                      {zh
+                        ? "在打开/保存对话框内按鼠标中键弹出快捷目录菜单"
+                        : "Middle-click inside file dialogs for quick folder menu"}
                     </div>
                   </div>
                   <FluentToggle
@@ -417,9 +519,13 @@ export const SettingsView: React.FC<Props> = ({
 
                 <div className="flex items-center justify-between gap-4">
                   <div>
-                    <div className="text-sm font-medium">终端窗口按 Ctrl+G 自动 cd</div>
+                    <div className="text-sm font-medium">
+                      {zh ? "终端窗口按 Ctrl+G 自动 cd" : "Terminal Ctrl+G Auto-cd"}
+                    </div>
                     <div className={`text-xs mt-0.5 ${dark ? "text-zinc-400" : "text-zinc-500"}`}>
-                      在 Windows Terminal / PowerShell / CMD 中按 Ctrl+G 自动跳转到当前资源管理器目录
+                      {zh
+                        ? "在 Windows Terminal / PowerShell / CMD 中按 Ctrl+G 跳转到当前资源管理器目录"
+                        : "Press Ctrl+G in Windows Terminal / PowerShell to cd to active folder"}
                     </div>
                   </div>
                   <FluentToggle
@@ -432,12 +538,7 @@ export const SettingsView: React.FC<Props> = ({
                 <div className={`h-px ${dark ? "bg-white/8" : "bg-black/6"}`} />
 
                 <div className="flex items-center justify-between gap-4">
-                  <div>
-                    <div className="text-sm font-medium">开机自启</div>
-                    <div className={`text-xs mt-0.5 ${dark ? "text-zinc-400" : "text-zinc-500"}`}>
-                      登录 Windows 自动启动轻量托盘守护进程
-                    </div>
-                  </div>
+                  <div className="text-sm font-medium">{zh ? "开机自启" : "Launch at Startup"}</div>
                   <FluentToggle
                     checked={config.autoStart}
                     onChange={(v) => updateConfig({ autoStart: v })}
@@ -446,27 +547,58 @@ export const SettingsView: React.FC<Props> = ({
                 </div>
 
                 <div className="flex items-center justify-between gap-4">
-                  <div className="text-sm font-medium">主题外观 (Win11 Mica / Acrylic)</div>
-                  <div
-                    className={`flex p-1 rounded-xl ${
-                      dark ? "bg-black/30" : "bg-black/5"
-                    }`}
-                  >
-                    {(["system", "light", "dark"] as const).map((t) => (
+                  <div className="text-sm font-medium">{zh ? "界面语言 / Language" : "Language"}</div>
+                  <div className={`flex p-1 rounded-xl ${dark ? "bg-black/30" : "bg-black/5"}`}>
+                    {(["zh", "en"] as const).map((l) => (
                       <button
-                        key={t}
+                        key={l}
                         type="button"
-                        onClick={() => updateConfig({ theme: t })}
-                        style={config.theme === t ? { backgroundColor: accentColor } : undefined}
+                        onClick={() => updateConfig({ language: l })}
+                        style={config.language === l ? { backgroundColor: accentColor } : undefined}
                         className={`px-3 py-1 rounded-lg text-xs font-medium cursor-pointer transition ${
-                          config.theme === t
+                          config.language === l
                             ? "text-white shadow-2xs"
                             : dark
-                            ? "text-zinc-300 hover:text-white"
-                            : "text-zinc-600 hover:text-zinc-900"
+                            ? "text-zinc-300"
+                            : "text-zinc-600"
                         }`}
                       >
-                        {t === "system" ? "跟随系统" : t === "light" ? "浅色" : "深色"}
+                        {l === "zh" ? "简体中文" : "English"}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between gap-4">
+                  <div className="text-sm font-medium">
+                    {zh ? "主题外观 (Win11 Mica / Acrylic)" : "Theme (Win11 Mica / Acrylic)"}
+                  </div>
+                  <div className={`flex p-1 rounded-xl ${dark ? "bg-black/30" : "bg-black/5"}`}>
+                    {(["system", "light", "dark"] as const).map((th) => (
+                      <button
+                        key={th}
+                        type="button"
+                        onClick={() => updateConfig({ theme: th })}
+                        style={config.theme === th ? { backgroundColor: accentColor } : undefined}
+                        className={`px-3 py-1 rounded-lg text-xs font-medium cursor-pointer transition ${
+                          config.theme === th
+                            ? "text-white shadow-2xs"
+                            : dark
+                            ? "text-zinc-300"
+                            : "text-zinc-600"
+                        }`}
+                      >
+                        {th === "system"
+                          ? zh
+                            ? "跟随系统"
+                            : "System"
+                          : th === "light"
+                          ? zh
+                            ? "浅色"
+                            : "Light"
+                          : zh
+                          ? "深色"
+                          : "Dark"}
                       </button>
                     ))}
                   </div>
@@ -477,14 +609,14 @@ export const SettingsView: React.FC<Props> = ({
 
           {tab === "service" && (
             <>
-              <h2 className="text-lg font-bold">NTFS MFT + USN 后台索引服务</h2>
+              <h2 className="text-lg font-bold">{t.nav.service}</h2>
 
               <section className={`rounded-2xl border p-5 space-y-4 backdrop-blur-md ${cardClass}`}>
                 <div className="flex items-center justify-between">
                   <div>
-                    <div className="text-sm font-semibold">RustSearchService 状态</div>
+                    <div className="text-sm font-semibold">RustSearchService (Arena + 快照加速)</div>
                     <p className={`text-xs mt-0.5 ${dark ? "text-zinc-400" : "text-zinc-500"}`}>
-                      LocalSystem 服务负责 MFT 扫描与 USN 监听，普通权限主程序通过 Named Pipe 毫秒查询
+                      紧凑连续 Arena 内存池 + MFT 二进制快照冷启动 + USN Journal 实时增量
                     </p>
                   </div>
                   <span
@@ -497,10 +629,12 @@ export const SettingsView: React.FC<Props> = ({
                     <CheckCircle2 className="w-3.5 h-3.5" />
                     {svc?.pipeConnected
                       ? svc.indexStatus?.scanning
-                        ? "正在扫描"
-                        : "运行正常"
+                        ? "扫描中"
+                        : svc.indexStatus?.loadedFromSnapshot
+                        ? "快照秒启"
+                        : t.nav.running
                       : svc?.installed
-                      ? "已安装未运行"
+                      ? "未运行"
                       : "未安装"}
                   </span>
                 </div>
@@ -508,21 +642,24 @@ export const SettingsView: React.FC<Props> = ({
                 {svc?.indexStatus && (
                   <div className="grid grid-cols-3 gap-3">
                     <div className={`rounded-xl p-3 ${dark ? "bg-white/5" : "bg-black/[0.03]"}`}>
-                      <div className="text-[11px] text-zinc-400">全盘索引总数</div>
+                      <div className="text-[11px] text-zinc-400">总索引条数</div>
                       <div className="text-lg font-bold mt-0.5">
                         {svc.indexStatus.totalEntries.toLocaleString()}
                       </div>
                     </div>
                     <div className={`rounded-xl p-3 ${dark ? "bg-white/5" : "bg-black/[0.03]"}`}>
-                      <div className="text-[11px] text-zinc-400">全量扫描耗时</div>
+                      <div className="text-[11px] text-zinc-400">加载/扫描耗时</div>
                       <div className="text-lg font-bold mt-0.5">
                         {(svc.indexStatus.lastScanMs / 1000).toFixed(2)} s
                       </div>
                     </div>
                     <div className={`rounded-xl p-3 ${dark ? "bg-white/5" : "bg-black/[0.03]"}`}>
-                      <div className="text-[11px] text-zinc-400">NTFS 卷数</div>
+                      <div className="text-[11px] text-zinc-400">NTFS 卷 / 自定义</div>
                       <div className="text-lg font-bold mt-0.5">
-                        {svc.indexStatus.volumes.length} 块
+                        {svc.indexStatus.volumes.length} 卷
+                        {svc.indexStatus.extraEntries > 0
+                          ? ` + ${svc.indexStatus.extraEntries}`
+                          : ""}
                       </div>
                     </div>
                   </div>
@@ -539,8 +676,8 @@ export const SettingsView: React.FC<Props> = ({
                       >
                         <HardDrive className="w-3.5 h-3.5 text-blue-500" />
                         <span className="font-semibold">{v.drive}</span>
-                        <span>{v.count.toLocaleString()} 项</span>
-                        {v.usnActive && <span className="text-emerald-500">· USN实时</span>}
+                        <span>{v.count.toLocaleString()}</span>
+                        {v.usnActive && <span className="text-emerald-500">· USN</span>}
                       </div>
                     ))}
                   </div>
@@ -566,7 +703,7 @@ export const SettingsView: React.FC<Props> = ({
                       className="px-3.5 py-2 rounded-xl text-xs font-semibold bg-[#2563EB] hover:bg-blue-700 text-white flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                     >
                       <RefreshCw className="w-3.5 h-3.5" />
-                      重新扫描全盘 MFT
+                      重新扫描全盘与监视目录
                     </button>
                   )}
                   {svc?.installed && (
@@ -592,6 +729,59 @@ export const SettingsView: React.FC<Props> = ({
                 </div>
               </section>
 
+              {/* Non-NTFS / WebDAV / Removable custom watch dirs */}
+              <section className={`rounded-2xl border p-5 space-y-3 backdrop-blur-md ${cardClass}`}>
+                <div className="flex items-center gap-2">
+                  <FolderPlus className="w-4 h-4 text-blue-500" />
+                  <div className="text-sm font-semibold">
+                    自定义监视目录（支持 U 盘 / exFAT / WebDAV / SMB 映射盘）
+                  </div>
+                </div>
+                <div className="flex gap-2">
+                  <input
+                    value={watchDirDraft}
+                    onChange={(e) => setWatchDirDraft(e.target.value)}
+                    placeholder="例如 Z:\ 或 \\server\share\docs"
+                    className={`flex-1 rounded-xl border px-3 py-1.5 text-xs font-mono outline-none ${
+                      dark ? "border-white/10 bg-black/25" : "border-zinc-200 bg-zinc-50"
+                    }`}
+                  />
+                  <button
+                    type="button"
+                    onClick={handleAddWatchDir}
+                    className="px-3.5 py-1.5 rounded-xl bg-[#2563EB] hover:bg-blue-700 text-white text-xs font-semibold flex items-center gap-1 cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    添加
+                  </button>
+                </div>
+                {config.extraWatchDirs.length > 0 && (
+                  <div className="space-y-1.5">
+                    {config.extraWatchDirs.map((dir) => (
+                      <div
+                        key={dir}
+                        className={`flex items-center justify-between px-3 py-1.5 rounded-xl text-xs font-mono ${
+                          dark ? "bg-white/5" : "bg-black/[0.03]"
+                        }`}
+                      >
+                        <span className="truncate">{dir}</span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateConfig({
+                              extraWatchDirs: config.extraWatchDirs.filter((d) => d !== dir),
+                            })
+                          }
+                          className="p-1 text-rose-500 hover:bg-rose-500/15 rounded-lg cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+
               <section className={`rounded-2xl border p-5 space-y-3 backdrop-blur-md ${cardClass}`}>
                 <div className="flex items-center justify-between">
                   <div className="text-sm font-semibold">排除路径关键字（每行一个）</div>
@@ -611,7 +801,7 @@ export const SettingsView: React.FC<Props> = ({
                   </button>
                 </div>
                 <textarea
-                  rows={4}
+                  rows={3}
                   value={excludeText}
                   onChange={(e) => setExcludeText(e.target.value)}
                   className={`w-full rounded-xl p-3 text-xs font-mono border outline-none ${
@@ -626,14 +816,9 @@ export const SettingsView: React.FC<Props> = ({
 
           {tab === "web" && (
             <>
-              <h2 className="text-lg font-bold">网页搜索关键字</h2>
+              <h2 className="text-lg font-bold">{t.nav.web}</h2>
               <section className={`rounded-2xl border p-5 space-y-3 backdrop-blur-md ${cardClass}`}>
-                <p className={`text-xs ${dark ? "text-zinc-400" : "text-zinc-500"}`}>
-                  双击 Ctrl 后输入 <code className="font-mono">关键字 + 空格 + 搜索词</code>（例如{" "}
-                  <code className="font-mono">g rust</code> 或{" "}
-                  <code className="font-mono">bd 天气</code>）即可直达网页搜索。
-                </p>
-
+                <div className="text-sm font-semibold">网页搜索关键字</div>
                 <div className="space-y-1.5">
                   {config.webSearches.map((rule) => (
                     <div
@@ -646,11 +831,7 @@ export const SettingsView: React.FC<Props> = ({
                         {rule.keyword}
                       </span>
                       <span className="font-medium shrink-0">{rule.name}</span>
-                      <span
-                        className={`flex-1 font-mono truncate ${
-                          dark ? "text-zinc-400" : "text-zinc-500"
-                        }`}
-                      >
+                      <span className={`flex-1 font-mono truncate ${dark ? "text-zinc-400" : "text-zinc-500"}`}>
                         {rule.urlTemplate}
                       </span>
                       <button
@@ -669,45 +850,104 @@ export const SettingsView: React.FC<Props> = ({
                     </div>
                   ))}
                 </div>
-
-                <div
-                  className={`pt-3 border-t grid grid-cols-12 gap-2 ${
-                    dark ? "border-white/10" : "border-black/6"
-                  }`}
-                >
+                <div className={`pt-3 border-t grid grid-cols-12 gap-2 ${dark ? "border-white/10" : "border-black/6"}`}>
                   <input
                     value={newKw}
                     onChange={(e) => setNewKw(e.target.value)}
-                    placeholder="关键字 (如 npm)"
-                    className={`col-span-3 rounded-lg border px-2.5 py-1.5 text-xs outline-none ${
-                      dark
-                        ? "border-white/10 bg-black/25"
-                        : "border-zinc-200 bg-zinc-50"
-                    }`}
+                    placeholder="关键字"
+                    className={`col-span-2 rounded-lg border px-2.5 py-1.5 text-xs outline-none ${dark ? "border-white/10 bg-black/25" : "border-zinc-200 bg-zinc-50"}`}
                   />
                   <input
                     value={newWebName}
                     onChange={(e) => setNewWebName(e.target.value)}
                     placeholder="名称"
-                    className={`col-span-3 rounded-lg border px-2.5 py-1.5 text-xs outline-none ${
-                      dark
-                        ? "border-white/10 bg-black/25"
-                        : "border-zinc-200 bg-zinc-50"
-                    }`}
+                    className={`col-span-3 rounded-lg border px-2.5 py-1.5 text-xs outline-none ${dark ? "border-white/10 bg-black/25" : "border-zinc-200 bg-zinc-50"}`}
                   />
                   <input
                     value={newUrl}
                     onChange={(e) => setNewUrl(e.target.value)}
                     placeholder="https://.../?q={query}"
-                    className={`col-span-4 rounded-lg border px-2.5 py-1.5 text-xs font-mono outline-none ${
-                      dark
-                        ? "border-white/10 bg-black/25"
-                        : "border-zinc-200 bg-zinc-50"
-                    }`}
+                    className={`col-span-5 rounded-lg border px-2.5 py-1.5 text-xs font-mono outline-none ${dark ? "border-white/10 bg-black/25" : "border-zinc-200 bg-zinc-50"}`}
                   />
                   <button
                     type="button"
                     onClick={handleAddWebRule}
+                    className="col-span-2 rounded-lg bg-[#2563EB] hover:bg-blue-700 text-white text-xs font-semibold flex items-center justify-center gap-1 cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    添加
+                  </button>
+                </div>
+              </section>
+
+              {/* Custom Developer Commands */}
+              <section className={`rounded-2xl border p-5 space-y-3 backdrop-blur-md ${cardClass}`}>
+                <div className="flex items-center gap-2">
+                  <Terminal className="w-4 h-4 text-violet-500" />
+                  <div className="text-sm font-semibold">自定义快捷命令（开发者工作流）</div>
+                </div>
+                <p className={`text-xs ${dark ? "text-zinc-400" : "text-zinc-500"}`}>
+                  例如关键字 <code className="font-mono">ssh</code> → 程序 <code className="font-mono">wt.exe</code> → 参数 <code className="font-mono">ssh {"{query}"}</code>。
+                </p>
+                {config.customCommands.length > 0 && (
+                  <div className="space-y-1.5">
+                    {config.customCommands.map((c) => (
+                      <div
+                        key={c.keyword}
+                        className={`flex items-center gap-3 px-3 py-2 rounded-xl text-xs ${dark ? "bg-white/5" : "bg-black/[0.03]"}`}
+                      >
+                        <span className="px-2 py-0.5 rounded-md font-mono font-bold bg-violet-500/15 text-violet-500 shrink-0">
+                          {c.keyword}
+                        </span>
+                        <span className="font-medium shrink-0">{c.name}</span>
+                        <span className="flex-1 font-mono truncate text-zinc-400">
+                          {c.program} {c.args}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateConfig({
+                              customCommands: config.customCommands.filter(
+                                (x) => x.keyword !== c.keyword,
+                              ),
+                            })
+                          }
+                          className="p-1 text-rose-500 hover:bg-rose-500/15 rounded-lg cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                <div className={`pt-2 border-t grid grid-cols-12 gap-2 ${dark ? "border-white/10" : "border-black/6"}`}>
+                  <input
+                    value={cmdKw}
+                    onChange={(e) => setCmdKw(e.target.value)}
+                    placeholder="关键字"
+                    className={`col-span-2 rounded-lg border px-2 py-1.5 text-xs outline-none ${dark ? "border-white/10 bg-black/25" : "border-zinc-200 bg-zinc-50"}`}
+                  />
+                  <input
+                    value={cmdName}
+                    onChange={(e) => setCmdName(e.target.value)}
+                    placeholder="名称"
+                    className={`col-span-2 rounded-lg border px-2 py-1.5 text-xs outline-none ${dark ? "border-white/10 bg-black/25" : "border-zinc-200 bg-zinc-50"}`}
+                  />
+                  <input
+                    value={cmdProg}
+                    onChange={(e) => setCmdProg(e.target.value)}
+                    placeholder="程序 (如 wt.exe)"
+                    className={`col-span-3 rounded-lg border px-2 py-1.5 text-xs font-mono outline-none ${dark ? "border-white/10 bg-black/25" : "border-zinc-200 bg-zinc-50"}`}
+                  />
+                  <input
+                    value={cmdArgs}
+                    onChange={(e) => setCmdArgs(e.target.value)}
+                    placeholder="参数 (支持 {query})"
+                    className={`col-span-3 rounded-lg border px-2 py-1.5 text-xs font-mono outline-none ${dark ? "border-white/10 bg-black/25" : "border-zinc-200 bg-zinc-50"}`}
+                  />
+                  <button
+                    type="button"
+                    onClick={handleAddCustomCmd}
                     className="col-span-2 rounded-lg bg-[#2563EB] hover:bg-blue-700 text-white text-xs font-semibold flex items-center justify-center gap-1 cursor-pointer"
                   >
                     <Plus className="w-3.5 h-3.5" />
@@ -720,21 +960,15 @@ export const SettingsView: React.FC<Props> = ({
 
           {tab === "favorites" && (
             <>
-              <h2 className="text-lg font-bold">收藏夹管理</h2>
+              <h2 className="text-lg font-bold">{t.nav.favorites}</h2>
               <section className={`rounded-2xl border p-5 space-y-3 backdrop-blur-md ${cardClass}`}>
-                <p className={`text-xs ${dark ? "text-zinc-400" : "text-zinc-500"}`}>
-                  收藏的目录和文件会显示在文件对话框底部的「★ 收藏夹」标签页，以及双击 Ctrl 的默认置顶列表中。
-                </p>
-
                 <div className="flex gap-2">
                   <input
                     value={newFavPath}
                     onChange={(e) => setNewFavPath(e.target.value)}
-                    placeholder="输入目录或文件完整路径（如 E:\Antigravity-Moebyte）"
+                    placeholder="输入目录或文件完整路径"
                     className={`flex-1 rounded-xl border px-3 py-2 text-xs font-mono outline-none ${
-                      dark
-                        ? "border-white/10 bg-black/25"
-                        : "border-zinc-200 bg-zinc-50"
+                      dark ? "border-white/10 bg-black/25" : "border-zinc-200 bg-zinc-50"
                     }`}
                   />
                   <button
@@ -749,7 +983,7 @@ export const SettingsView: React.FC<Props> = ({
 
                 {config.favorites.length === 0 ? (
                   <div className="py-8 text-center text-xs text-zinc-400">
-                    暂无收藏项。你也可以在双击 Ctrl 搜索结果上按 → 键一键收藏任意文件或目录！
+                    暂无收藏项。在双击 Ctrl 搜索结果上按 → 即可一键收藏！
                   </div>
                 ) : (
                   <div className="space-y-1.5">
@@ -763,11 +997,7 @@ export const SettingsView: React.FC<Props> = ({
                         <Folder className="w-4 h-4 text-amber-500 shrink-0" />
                         <div className="min-w-0 flex-1">
                           <div className="font-semibold truncate">{fav.name}</div>
-                          <div
-                            className={`font-mono text-[11px] truncate ${
-                              dark ? "text-zinc-400" : "text-zinc-500"
-                            }`}
-                          >
+                          <div className={`font-mono text-[11px] truncate ${dark ? "text-zinc-400" : "text-zinc-500"}`}>
                             {fav.path}
                           </div>
                         </div>
@@ -775,9 +1005,7 @@ export const SettingsView: React.FC<Props> = ({
                           type="button"
                           onClick={() =>
                             updateConfig({
-                              favorites: config.favorites.filter(
-                                (f) => f.path !== fav.path,
-                              ),
+                              favorites: config.favorites.filter((f) => f.path !== fav.path),
                             })
                           }
                           className="p-1.5 text-rose-500 hover:bg-rose-500/15 rounded-lg cursor-pointer"
@@ -794,7 +1022,7 @@ export const SettingsView: React.FC<Props> = ({
 
           {tab === "about" && (
             <>
-              <h2 className="text-lg font-bold">关于与更新</h2>
+              <h2 className="text-lg font-bold">{t.nav.about}</h2>
               <AboutPage
                 dark={dark}
                 config={config}

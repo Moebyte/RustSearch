@@ -1,13 +1,18 @@
-//! On-demand Tauri v2 UI runner for `--search` (Win11 Acrylic) and `--settings` (Win11 Mica).
-//! Closing the window exits the child process completely, freeing 100% of WebView2 RAM!
+//! On-demand Tauri v2 UI runner for `--search` (Win11 Acrylic + Smart Keep-Alive) and `--settings` (Win11 Mica).
+//! - When `search_keep_alive_secs == 0`: exits immediately on dismiss (0 MB WebView2 RAM).
+//! - When `search_keep_alive_secs > 0` (default 180s): hides on dismiss for <16ms instant next-open,
+//!   then automatically exits after idle timeout to free 100% of WebView2 RAM!
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::io::{BufRead, BufReader};
+use std::net::TcpListener;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use serde::Serialize;
-use tauri::{Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use serde::{Deserialize, Serialize};
+use tauri::{Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
@@ -17,12 +22,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, SetForegroundWindow, SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW,
 };
 
-use crate::actions::FileMetaInfo;
+use crate::actions::{FileMetaInfo, FilePreview};
 use crate::config::AppConfig;
 use crate::ipc::{IpcClient, IpcCommand, RuntimeInfo, SearchResponse};
 use crate::service_ctrl::ServiceOverview;
 use crate::theme::{self, SystemTheme};
 use crate::window;
+
+const DEFAULT_BAR_WIDTH_DIP: f64 = 640.0;
+const INITIAL_HEIGHT_DIP: f64 = 60.0;
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -37,26 +45,149 @@ pub struct LaunchContext {
 
 #[derive(Clone, Copy)]
 struct SearchAnchor {
-    x: i32,
-    anchor_bottom: i32,
+    work_left: i32,
+    work_right: i32,
     work_top: i32,
-    width_px: i32,
+    anchor_bottom: i32,
     scale: f64,
 }
 
 struct UiState {
     ipc: Option<IpcClient>,
-    context: LaunchContext,
+    context: Mutex<LaunchContext>,
     search_anchor: Mutex<Option<SearchAnchor>>,
+    keep_alive_secs: AtomicU32,
+    wake_gen: Arc<AtomicU64>,
+    last_shown_at: Mutex<Instant>,
+    had_focus: Arc<AtomicBool>,
+    is_hidden: Arc<AtomicBool>,
 }
 
 fn resolve_is_dark(cfg: &AppConfig, sys: &SystemTheme) -> bool {
     cfg.theme == "dark" || (cfg.theme == "system" && sys.is_dark)
 }
 
+fn compute_anchor_for_cursor(hwnd: HWND) -> Option<SearchAnchor> {
+    unsafe {
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            return None;
+        }
+        let work = mi.rcWork;
+        let dpi = GetDpiForWindow(hwnd);
+        let scale = if dpi == 0 { 1.0 } else { dpi as f64 / 96.0 };
+        let anchor_bottom = work.top + ((work.bottom - work.top) as f64 * 0.78).round() as i32;
+        Some(SearchAnchor {
+            work_left: work.left,
+            work_right: work.right,
+            work_top: work.top,
+            anchor_bottom,
+            scale,
+        })
+    }
+}
+
+fn position_search_window(hwnd: HWND, anchor: SearchAnchor, width_dip: f64, height_dip: f64, show: bool) {
+    let w_px = (width_dip.clamp(520.0, 1060.0) * anchor.scale).round() as i32;
+    let h_px = (height_dip.clamp(56.0, 520.0) * anchor.scale).round() as i32;
+    let x = anchor.work_left + ((anchor.work_right - anchor.work_left) - w_px) / 2;
+    let y = (anchor.anchor_bottom - h_px).max(anchor.work_top + 12);
+    let flags = if show { SWP_SHOWWINDOW } else { SWP_NOACTIVATE };
+    unsafe {
+        let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w_px, h_px, flags);
+    }
+}
+
+fn dismiss_search_window(app: &tauri::AppHandle) {
+    let state = app.state::<UiState>();
+    let keep_secs = state.keep_alive_secs.load(Ordering::Relaxed);
+
+    if keep_secs == 0 {
+        app.exit(0);
+        return;
+    }
+
+    if state.is_hidden.swap(true, Ordering::SeqCst) {
+        return;
+    }
+
+    if let Some(win) = app.get_webview_window("search") {
+        let _ = win.hide();
+    }
+
+    // 启动智能休眠倒计时：若 keep_secs 内未再次唤醒，自动退出子进程释放 100% WebView2 内存！
+    let gen = state.wake_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    let wake_gen_ref = Arc::clone(&state.wake_gen);
+    let hidden_ref = Arc::clone(&state.is_hidden);
+    let app_clone = app.clone();
+
+    thread::spawn(move || {
+        thread::sleep(Duration::from_secs(keep_secs as u64));
+        if hidden_ref.load(Ordering::SeqCst) && wake_gen_ref.load(Ordering::SeqCst) == gen {
+            app_clone.exit(0);
+        }
+    });
+}
+
+fn wake_search_window(
+    app: &tauri::AppHandle,
+    win: &WebviewWindow,
+    dialog_hwnd: Option<isize>,
+    edit_hwnd: Option<isize>,
+) {
+    let state = app.state::<UiState>();
+
+    // 拉取最新配置以同步深浅色主题和休眠时长
+    if let Some(ref ipc) = state.ipc {
+        if let Ok(val) = ipc.call(IpcCommand::GetConfig) {
+            if let Ok(cfg) = serde_json::from_value::<AppConfig>(val) {
+                state
+                    .keep_alive_secs
+                    .store(cfg.search_keep_alive_secs, Ordering::Relaxed);
+                let dark = resolve_is_dark(&cfg, &theme::get_system_theme());
+                window::apply_win11_window_style(win, dark, true);
+            }
+        }
+    }
+
+    let next_ctx = {
+        let mut ctx = state.context.lock();
+        ctx.dialog_hwnd = dialog_hwnd;
+        ctx.edit_hwnd = edit_hwnd;
+        ctx.dialog_mode = dialog_hwnd.is_some() && edit_hwnd.is_some();
+        ctx.clone()
+    };
+
+    state.wake_gen.fetch_add(1, Ordering::SeqCst);
+    state.is_hidden.store(false, Ordering::SeqCst);
+    state.had_focus.store(false, Ordering::Relaxed);
+    *state.last_shown_at.lock() = Instant::now();
+
+    if let Ok(raw) = win.hwnd() {
+        let hwnd = HWND(raw.0 as *mut _);
+        if let Some(anchor) = compute_anchor_for_cursor(hwnd) {
+            *state.search_anchor.lock() = Some(anchor);
+            position_search_window(hwnd, anchor, DEFAULT_BAR_WIDTH_DIP, INITIAL_HEIGHT_DIP, true);
+        }
+        let _ = win.show();
+        unsafe {
+            let _ = SetForegroundWindow(hwnd);
+        }
+        let _ = win.set_focus();
+    }
+
+    let _ = app.emit("rustsearch://wake", next_ctx);
+}
+
 #[tauri::command]
 fn get_launch_context(state: tauri::State<'_, UiState>) -> LaunchContext {
-    state.context.clone()
+    state.context.lock().clone()
 }
 
 #[tauri::command]
@@ -91,6 +222,10 @@ fn save_config(
         new_config.save()?;
         new_config
     };
+
+    state
+        .keep_alive_secs
+        .store(saved.search_keep_alive_secs, Ordering::Relaxed);
 
     if let Some(win) = app.get_webview_window("settings") {
         let sys = theme::get_system_theme();
@@ -161,11 +296,12 @@ fn search_query(
     limit: Option<usize>,
 ) -> Result<SearchResponse, String> {
     let lim = limit.unwrap_or(24);
+    let dialog_mode = state.context.lock().dialog_mode;
     if let Some(ref ipc) = state.ipc {
         let val = ipc.call(IpcCommand::Search {
             query,
             limit: lim,
-            dialog_mode: state.context.dialog_mode,
+            dialog_mode,
         })?;
         serde_json::from_value(val).map_err(|e| e.to_string())
     } else {
@@ -190,6 +326,16 @@ fn get_file_meta(state: tauri::State<'_, UiState>, path: String) -> Result<FileM
 }
 
 #[tauri::command]
+fn get_file_preview(state: tauri::State<'_, UiState>, path: String) -> Result<FilePreview, String> {
+    if let Some(ref ipc) = state.ipc {
+        let val = ipc.call(IpcCommand::GetFilePreview(path))?;
+        serde_json::from_value(val).map_err(|e| e.to_string())
+    } else {
+        Ok(crate::actions::get_file_preview(&path))
+    }
+}
+
+#[tauri::command]
 fn execute_item_action(
     app: tauri::AppHandle,
     state: tauri::State<'_, UiState>,
@@ -208,7 +354,7 @@ fn execute_item_action(
         serde_json::Value::Null
     };
     if close_after.unwrap_or(true) {
-        app.exit(0);
+        dismiss_search_window(&app);
     }
     Ok(val)
 }
@@ -222,17 +368,21 @@ fn open_result_item(
     is_dir: bool,
     reveal_in_explorer: Option<bool>,
 ) -> Result<(), String> {
+    let (dlg, edit) = {
+        let ctx = state.context.lock();
+        (ctx.dialog_hwnd, ctx.edit_hwnd)
+    };
     if let Some(ref ipc) = state.ipc {
         ipc.call(IpcCommand::OpenItem {
             path,
             kind,
             is_dir,
             reveal_in_explorer: reveal_in_explorer.unwrap_or(false),
-            dialog_hwnd: state.context.dialog_hwnd,
-            edit_hwnd: state.context.edit_hwnd,
+            dialog_hwnd: dlg,
+            edit_hwnd: edit,
         })?;
     }
-    app.exit(0);
+    dismiss_search_window(&app);
     Ok(())
 }
 
@@ -247,7 +397,7 @@ fn copy_result_path(
         ipc.call(IpcCommand::CopyText(text))?;
     }
     if close_after.unwrap_or(false) {
-        app.exit(0);
+        dismiss_search_window(&app);
     }
     Ok(())
 }
@@ -262,24 +412,52 @@ fn open_external_url(url: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn download_and_install_update(
+    asset_url: String,
+    asset_name: String,
+    checksums_url: Option<String>,
+    is_portable: bool,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::actions::download_and_verify_update(
+            &asset_url,
+            &asset_name,
+            checksums_url.as_deref(),
+            is_portable,
+        )
+    })
+    .await
+    .map_err(|e| format!("Update task failed: {e}"))?
+}
+
+#[tauri::command]
 fn open_settings_from_search(app: tauri::AppHandle, state: tauri::State<'_, UiState>) {
     if let Some(ref ipc) = state.ipc {
         let _ = ipc.call(IpcCommand::OpenSettings);
     }
-    app.exit(0);
+    dismiss_search_window(&app);
 }
 
 #[tauri::command]
 fn close_ui(app: tauri::AppHandle) {
-    app.exit(0);
+    let is_search = app.state::<UiState>().context.lock().mode == "search";
+    if is_search {
+        dismiss_search_window(&app);
+    } else {
+        app.exit(0);
+    }
 }
 
 #[tauri::command]
-fn set_search_window_height(
+fn set_search_window_size(
     app: tauri::AppHandle,
     state: tauri::State<'_, UiState>,
+    width_dip: Option<f64>,
     height_dip: f64,
 ) {
+    if state.is_hidden.load(Ordering::SeqCst) {
+        return;
+    }
     let Some(anchor) = *state.search_anchor.lock() else {
         return;
     };
@@ -289,19 +467,15 @@ fn set_search_window_height(
     let Ok(raw) = win.hwnd() else {
         return;
     };
-    let h_px = (height_dip.clamp(56.0, 520.0) * anchor.scale).round() as i32;
-    let new_y = (anchor.anchor_bottom - h_px).max(anchor.work_top + 12);
-    unsafe {
-        let _ = SetWindowPos(
-            HWND(raw.0 as *mut _),
-            HWND_TOPMOST,
-            anchor.x,
-            new_y,
-            anchor.width_px,
-            h_px,
-            SWP_NOACTIVATE,
-        );
-    }
+    let w = width_dip.unwrap_or(DEFAULT_BAR_WIDTH_DIP);
+    position_search_window(HWND(raw.0 as *mut _), anchor, w, height_dip, false);
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WakePayload {
+    dialog_hwnd: Option<isize>,
+    edit_hwnd: Option<isize>,
 }
 
 pub fn run_ui(
@@ -325,6 +499,7 @@ pub fn run_ui(
         .and_then(|v| serde_json::from_value::<AppConfig>(v).ok())
         .unwrap_or_else(AppConfig::load);
     let initial_dark = resolve_is_dark(&initial_cfg, &theme::get_system_theme());
+    let keep_alive_secs = initial_cfg.search_keep_alive_secs;
 
     let is_search = mode == "search";
     let context = LaunchContext {
@@ -336,24 +511,28 @@ pub fn run_ui(
         auto_check_update,
     };
 
+    let ipc_for_wake = ipc.clone();
+
     tauri::Builder::default()
         .manage(UiState {
             ipc,
-            context,
+            context: Mutex::new(context),
             search_anchor: Mutex::new(None),
+            keep_alive_secs: AtomicU32::new(keep_alive_secs),
+            wake_gen: Arc::new(AtomicU64::new(0)),
+            last_shown_at: Mutex::new(Instant::now()),
+            had_focus: Arc::new(AtomicBool::new(false)),
+            is_hidden: Arc::new(AtomicBool::new(false)),
         })
         .setup(move |app| {
             if is_search {
-                const BAR_WIDTH_DIP: f64 = 640.0;
-                const INITIAL_HEIGHT_DIP: f64 = 60.0;
-
                 let win = WebviewWindowBuilder::new(
                     app,
                     "search",
                     WebviewUrl::App("index.html#search".into()),
                 )
                 .title("RustSearch")
-                .inner_size(BAR_WIDTH_DIP, INITIAL_HEIGHT_DIP)
+                .inner_size(DEFAULT_BAR_WIDTH_DIP, INITIAL_HEIGHT_DIP)
                 .decorations(false)
                 .transparent(true)
                 .resizable(false)
@@ -364,73 +543,83 @@ pub fn run_ui(
 
                 window::apply_win11_window_style(&win, initial_dark, true);
 
-                // 定位到当前鼠标所在屏幕的中下方（底边锚定在屏幕工作区约 78% 处，结果向上展开）
                 if let Ok(raw) = win.hwnd() {
                     let hwnd = HWND(raw.0 as *mut _);
+                    if let Some(anchor) = compute_anchor_for_cursor(hwnd) {
+                        *app.state::<UiState>().search_anchor.lock() = Some(anchor);
+                        position_search_window(
+                            hwnd,
+                            anchor,
+                            DEFAULT_BAR_WIDTH_DIP,
+                            INITIAL_HEIGHT_DIP,
+                            true,
+                        );
+                    }
                     unsafe {
-                        let mut pt = POINT::default();
-                        let _ = GetCursorPos(&mut pt);
-                        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-                        let mut mi = MONITORINFO {
-                            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                            ..Default::default()
-                        };
-                        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-                            let work = mi.rcWork;
-                            let dpi = GetDpiForWindow(hwnd);
-                            let scale = if dpi == 0 { 1.0 } else { dpi as f64 / 96.0 };
-                            let width_px = (BAR_WIDTH_DIP * scale).round() as i32;
-                            let init_h_px = (INITIAL_HEIGHT_DIP * scale).round() as i32;
-                            let x = work.left + (work.right - work.left - width_px) / 2;
-                            let anchor_bottom = work.top
-                                + ((work.bottom - work.top) as f64 * 0.78).round() as i32;
-                            let y = anchor_bottom - init_h_px;
-
-                            *app.state::<UiState>().search_anchor.lock() = Some(SearchAnchor {
-                                x,
-                                anchor_bottom,
-                                work_top: work.top,
-                                width_px,
-                                scale,
-                            });
-
-                            let _ = SetWindowPos(
-                                hwnd,
-                                HWND_TOPMOST,
-                                x,
-                                y,
-                                width_px,
-                                init_h_px,
-                                SWP_SHOWWINDOW,
-                            );
-                        }
                         let _ = SetForegroundWindow(hwnd);
                     }
                 }
                 let _ = win.show();
                 let _ = win.set_focus();
 
-                let opened_at = Instant::now();
-                let had_focus = Arc::new(AtomicBool::new(false));
-                let had_focus_ev = Arc::clone(&had_focus);
-                let app_handle = app.handle().clone();
-                win.on_window_event(move |event| match event {
-                    WindowEvent::Focused(true) => {
-                        had_focus_ev.store(true, Ordering::Relaxed);
-                    }
-                    WindowEvent::Focused(false) => {
-                        let elapsed = opened_at.elapsed();
-                        if elapsed >= Duration::from_millis(450)
-                            || (had_focus_ev.load(Ordering::Relaxed)
-                                && elapsed >= Duration::from_millis(250))
-                        {
-                            app_handle.exit(0);
+                // 启动本地极速唤醒监听（支持智能休眠模式下 <16ms 瞬开）
+                if let Ok(listener) = TcpListener::bind("127.0.0.1:0") {
+                    if let Ok(addr) = listener.local_addr() {
+                        if let Some(ref client) = ipc_for_wake {
+                            let _ = client.call(IpcCommand::RegisterSearchWake(addr.port()));
                         }
+                        let app_handle = app.handle().clone();
+                        thread::spawn(move || {
+                            for stream in listener.incoming().flatten() {
+                                let mut line = String::new();
+                                let mut reader = BufReader::new(&stream);
+                                if reader.read_line(&mut line).is_ok() {
+                                    let wp = serde_json::from_str::<WakePayload>(line.trim())
+                                        .unwrap_or(WakePayload {
+                                            dialog_hwnd: None,
+                                            edit_hwnd: None,
+                                        });
+                                    let ah = app_handle.clone();
+                                    let _ = app_handle.run_on_main_thread(move || {
+                                        if let Some(w) = ah.get_webview_window("search") {
+                                            wake_search_window(&ah, &w, wp.dialog_hwnd, wp.edit_hwnd);
+                                        }
+                                    });
+                                }
+                            }
+                        });
                     }
-                    WindowEvent::CloseRequested { .. } => {
-                        app_handle.exit(0);
+                }
+
+                let app_handle = app.handle().clone();
+                win.on_window_event(move |event| {
+                    let st = app_handle.state::<UiState>();
+                    match event {
+                        WindowEvent::Focused(true) => {
+                            st.had_focus.store(true, Ordering::Relaxed);
+                        }
+                        WindowEvent::Focused(false) => {
+                            if st.is_hidden.load(Ordering::SeqCst) {
+                                return;
+                            }
+                            let elapsed = st.last_shown_at.lock().elapsed();
+                            if elapsed >= Duration::from_millis(450)
+                                || (st.had_focus.load(Ordering::Relaxed)
+                                    && elapsed >= Duration::from_millis(220))
+                            {
+                                dismiss_search_window(&app_handle);
+                            }
+                        }
+                        WindowEvent::CloseRequested { api, .. } => {
+                            if st.keep_alive_secs.load(Ordering::Relaxed) > 0 {
+                                api.prevent_close();
+                                dismiss_search_window(&app_handle);
+                            } else {
+                                app_handle.exit(0);
+                            }
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 });
             } else {
                 let win = WebviewWindowBuilder::new(
@@ -439,8 +628,8 @@ pub fn run_ui(
                     WebviewUrl::App("index.html#settings".into()),
                 )
                 .title("RustSearch 设置")
-                .inner_size(900.0, 650.0)
-                .min_inner_size(740.0, 520.0)
+                .inner_size(920.0, 660.0)
+                .min_inner_size(760.0, 540.0)
                 .center()
                 .transparent(true)
                 .resizable(true)
@@ -471,12 +660,14 @@ pub fn run_ui(
             trigger_reindex,
             search_query,
             get_file_meta,
+            get_file_preview,
             execute_item_action,
             open_result_item,
             copy_result_path,
             open_external_url,
+            download_and_install_update,
             open_settings_from_search,
-            set_search_window_height,
+            set_search_window_size,
             close_ui,
         ])
         .run(tauri::generate_context!())

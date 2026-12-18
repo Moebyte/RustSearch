@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import {
   CheckCircle2,
   CloudDownload,
+  Download,
   ExternalLink,
   Github,
   Heart,
@@ -10,8 +11,14 @@ import {
   ShieldCheck,
   Sparkles,
 } from "lucide-react";
+import { getText } from "../i18n";
 import type { AppConfig, RuntimeInfo } from "../types";
 import { MoebyteBadge, RustSearchIcon, RustSearchWordmark } from "./BrandLogos";
+
+interface GhAsset {
+  name: string;
+  browser_download_url: string;
+}
 
 interface UpdateResult {
   status: "idle" | "checking" | "up_to_date" | "available" | "error";
@@ -19,6 +26,9 @@ interface UpdateResult {
   releaseUrl?: string;
   notes?: string;
   message?: string;
+  assetUrl?: string;
+  assetName?: string;
+  checksumsUrl?: string;
 }
 
 interface Props {
@@ -53,12 +63,15 @@ export const AboutPage: React.FC<Props> = ({
   autoCheckOnMount = false,
   onUpdate,
 }) => {
+  const t = getText(config.language);
   const [repoDraft, setRepoDraft] = useState(
     config.updateRepo || "Moebyte/RustSearch",
   );
   const [updateState, setUpdateState] = useState<UpdateResult>({
     status: "idle",
   });
+  const [installing, setInstalling] = useState(false);
+  const [installMsg, setInstallMsg] = useState<string | null>(null);
   const autoCheckedRef = React.useRef(false);
 
   useEffect(() => {
@@ -72,7 +85,7 @@ export const AboutPage: React.FC<Props> = ({
     }
   }, [autoCheckOnMount]);
 
-  const currentVersion = runtime?.version || "0.1.0";
+  const currentVersion = runtime?.version || "0.2.0";
   const repoSlug = (config.updateRepo || "Moebyte/RustSearch").trim();
 
   const openUrl = (url: string) => {
@@ -94,12 +107,13 @@ export const AboutPage: React.FC<Props> = ({
     if (!targetRepo.includes("/")) {
       setUpdateState({
         status: "error",
-        message: "仓库格式应为 用户名/仓库名（例如 Moebyte/RustSearch）",
+        message: "仓库格式应为 owner/repo（例如 Moebyte/RustSearch）",
       });
       return;
     }
 
     setUpdateState({ status: "checking" });
+    setInstallMsg(null);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 8000);
 
@@ -116,14 +130,14 @@ export const AboutPage: React.FC<Props> = ({
       if (resp.status === 404) {
         setUpdateState({
           status: "error",
-          message: `尚未在 GitHub (${targetRepo}) 检测到已发布的 Release 版本`,
+          message: `尚未在 GitHub (${targetRepo}) 检测到已发布的 Release`,
         });
         return;
       }
       if (!resp.ok) {
         setUpdateState({
           status: "error",
-          message: `检查更新失败（HTTP ${resp.status}），请稍后重试`,
+          message: `检查更新失败（HTTP ${resp.status}）`,
         });
         return;
       }
@@ -132,29 +146,38 @@ export const AboutPage: React.FC<Props> = ({
         tag_name?: string;
         html_url?: string;
         body?: string;
+        assets?: GhAsset[];
       };
       const latest = (data.tag_name || "").trim();
       if (!latest) {
-        setUpdateState({
-          status: "error",
-          message: "未解析到有效版本号",
-        });
+        setUpdateState({ status: "error", message: "未解析到有效版本号" });
         return;
       }
 
       if (compareSemver(latest, currentVersion) > 0) {
+        const assets = data.assets || [];
+        const isPortable = Boolean(runtime?.isPortable);
+        const preferred = isPortable
+          ? assets.find((a) => a.name.toLowerCase().endsWith("_portable.zip"))
+          : assets.find((a) => a.name.toLowerCase().endsWith("-setup.exe")) ||
+            assets.find((a) => a.name.toLowerCase().endsWith("_portable.zip"));
+        const checksums = assets.find((a) => a.name === "SHA256SUMS.txt");
+
         setUpdateState({
           status: "available",
           latestVersion: latest,
           releaseUrl:
             data.html_url || `https://github.com/${targetRepo}/releases/latest`,
           notes: (data.body || "").slice(0, 360),
+          assetUrl: preferred?.browser_download_url,
+          assetName: preferred?.name,
+          checksumsUrl: checksums?.browser_download_url,
         });
       } else {
         setUpdateState({
           status: "up_to_date",
           latestVersion: latest,
-          message: `当前已是最新版本 (v${currentVersion})`,
+          message: t.about.upToDate(currentVersion),
         });
       }
     } catch {
@@ -166,13 +189,31 @@ export const AboutPage: React.FC<Props> = ({
     }
   };
 
+  const handleOneClickUpdate = async () => {
+    if (!updateState.assetUrl || !updateState.assetName) return;
+    setInstalling(true);
+    setInstallMsg(null);
+    try {
+      const msg = await invoke<string>("download_and_install_update", {
+        assetUrl: updateState.assetUrl,
+        assetName: updateState.assetName,
+        checksumsUrl: updateState.checksumsUrl || null,
+        isPortable: Boolean(runtime?.isPortable),
+      });
+      setInstallMsg(msg);
+    } catch (e) {
+      setInstallMsg(`更新失败: ${String(e)}`);
+    } finally {
+      setInstalling(false);
+    }
+  };
+
   const cardClass = dark
     ? "border-white/10 bg-[#252832]/80"
     : "border-black/8 bg-white/85 shadow-xs";
 
   return (
     <div className="space-y-4">
-      {/* Product Hero Card */}
       <div className={`rounded-2xl border p-5 backdrop-blur-md ${cardClass}`}>
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-4">
@@ -191,12 +232,12 @@ export const AboutPage: React.FC<Props> = ({
                         : "border-zinc-200 bg-zinc-50 text-zinc-600"
                     }`}
                   >
-                    {runtime.isPortable ? "绿色便携版" : "标准安装版"}
+                    {runtime.isPortable ? t.about.portable : t.about.installed}
                   </span>
                 )}
               </div>
               <p className={`mt-1 text-xs ${dark ? "text-zinc-400" : "text-zinc-500"}`}>
-                极速 NTFS MFT 全盘检索 · 双击 Ctrl 启动器 · Windows 文件对话框增强
+                {t.about.tagline}
               </p>
             </div>
           </div>
@@ -211,12 +252,11 @@ export const AboutPage: React.FC<Props> = ({
             }`}
           >
             <Github className="h-4 w-4" />
-            <span>GitHub 主页</span>
+            <span>{t.about.homepage}</span>
             <ExternalLink className="h-3 w-3 opacity-60" />
           </button>
         </div>
 
-        {/* Publisher Strip */}
         <div
           className={`mt-5 flex flex-wrap items-center justify-between gap-4 rounded-xl border px-4 py-3.5 ${
             dark
@@ -228,9 +268,9 @@ export const AboutPage: React.FC<Props> = ({
             <MoebyteBadge />
             <div className={`h-6 w-px ${dark ? "bg-white/10" : "bg-zinc-200"}`} />
             <div>
-              <div className="text-xs font-semibold">Moebyte 出品</div>
+              <div className="text-xs font-semibold">{t.about.publisherTitle}</div>
               <div className={`text-[11px] ${dark ? "text-zinc-400" : "text-zinc-500"}`}>
-                与 FlowBar、MoeFlyout 同源架构 · 零遥测 · 空闲 0 WebView2 内存
+                {t.about.publisherSub}
               </div>
             </div>
           </div>
@@ -245,28 +285,30 @@ export const AboutPage: React.FC<Props> = ({
         </div>
       </div>
 
-      {/* Online Update Card */}
+      {/* Online Update + One-click SHA-256 Download */}
       <div className={`space-y-4 rounded-2xl border p-5 backdrop-blur-md ${cardClass}`}>
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <div className="flex items-center gap-2 text-sm font-semibold">
               <CloudDownload className="h-4 w-4 text-[#2563EB] dark:text-blue-400" />
-              <span>检查在线更新</span>
+              <span>{t.about.updateTitle}</span>
             </div>
             <p className={`mt-0.5 text-xs ${dark ? "text-zinc-400" : "text-zinc-500"}`}>
-              通过 GitHub Releases API 检测最新版本，支持一键跳转下载便携版或安装包
+              {t.about.updateDesc}
             </p>
           </div>
           <button
             type="button"
             onClick={handleCheckUpdate}
-            disabled={updateState.status === "checking"}
+            disabled={updateState.status === "checking" || installing}
             className="inline-flex items-center gap-1.5 rounded-xl bg-[#2563EB] px-4 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-blue-700 disabled:opacity-60 cursor-pointer"
           >
             <RefreshCw
               className={`h-3.5 w-3.5 ${updateState.status === "checking" ? "animate-spin" : ""}`}
             />
-            <span>{updateState.status === "checking" ? "检查中..." : "检查更新"}</span>
+            <span>
+              {updateState.status === "checking" ? t.about.checking : t.about.checkBtn}
+            </span>
           </button>
         </div>
 
@@ -282,19 +324,39 @@ export const AboutPage: React.FC<Props> = ({
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-xs font-semibold text-[#2563EB] dark:text-blue-300">
                 <Sparkles className="h-4 w-4" />
-                <span>发现新版本 {updateState.latestVersion}</span>
+                <span>{t.about.foundNew(updateState.latestVersion || "")}</span>
               </div>
-              {updateState.releaseUrl && (
-                <button
-                  type="button"
-                  onClick={() => openUrl(updateState.releaseUrl!)}
-                  className="inline-flex items-center gap-1 rounded-lg bg-[#2563EB] px-3 py-1 text-xs font-medium text-white hover:bg-blue-700 cursor-pointer"
-                >
-                  <span>前往下载</span>
-                  <ExternalLink className="h-3 w-3" />
-                </button>
-              )}
+              <div className="flex items-center gap-2">
+                {updateState.assetUrl && (
+                  <button
+                    type="button"
+                    disabled={installing}
+                    onClick={handleOneClickUpdate}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-60 cursor-pointer"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>
+                      {installing ? t.about.downloading : t.about.oneClickUpdate}
+                    </span>
+                  </button>
+                )}
+                {updateState.releaseUrl && (
+                  <button
+                    type="button"
+                    onClick={() => openUrl(updateState.releaseUrl!)}
+                    className="inline-flex items-center gap-1 rounded-lg bg-[#2563EB] px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700 cursor-pointer"
+                  >
+                    <span>{t.about.goDownload}</span>
+                    <ExternalLink className="h-3 w-3" />
+                  </button>
+                )}
+              </div>
             </div>
+            {installMsg && (
+              <div className="rounded-lg bg-black/10 px-2.5 py-1.5 text-[11px] font-medium">
+                {installMsg}
+              </div>
+            )}
             {updateState.notes && (
               <p
                 className={`whitespace-pre-wrap text-[11px] leading-relaxed ${
@@ -319,13 +381,13 @@ export const AboutPage: React.FC<Props> = ({
           }`}
         >
           <span className={`text-xs ${dark ? "text-zinc-400" : "text-zinc-500"}`}>
-            更新源仓库：
+            {t.about.repoLabel}
           </span>
           <input
             type="text"
             value={repoDraft}
             onChange={(e) => setRepoDraft(e.target.value)}
-            placeholder="owner/repo (Moebyte/RustSearch)"
+            placeholder="Moebyte/RustSearch"
             className={`min-w-[200px] flex-1 rounded-lg border px-2.5 py-1.5 font-mono text-xs outline-none focus:border-[#2563EB] ${
               dark
                 ? "border-white/10 bg-black/25 text-zinc-200"
@@ -341,23 +403,22 @@ export const AboutPage: React.FC<Props> = ({
                 : "border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-50"
             }`}
           >
-            保存仓库
+            {t.about.saveRepo}
           </button>
         </div>
       </div>
 
-      {/* Credits */}
       <div className={`rounded-2xl border p-5 backdrop-blur-md ${cardClass}`}>
         <div className="flex items-center gap-2 text-sm font-semibold">
           <Heart className="h-4 w-4 text-rose-500" />
-          <span>致谢与开源协议</span>
+          <span>{t.about.creditsTitle}</span>
         </div>
         <p className={`mt-2 text-xs leading-relaxed ${dark ? "text-zinc-400" : "text-zinc-600"}`}>
-          RustSearch 灵感源自经典效率神器 Listary 与 Everything，完全采用 Rust + Win32 + Tauri v2 原生重写，以 MIT 协议开源。所有索引均在本地完成，不上传任何文件信息。
+          {t.about.creditsBody}
         </p>
         {runtime && (
           <p className={`mt-2 font-mono text-[11px] truncate ${dark ? "text-zinc-500" : "text-zinc-400"}`}>
-            配置文件：{runtime.configPath}
+            {t.about.configLabel} {runtime.configPath}
           </p>
         )}
       </div>

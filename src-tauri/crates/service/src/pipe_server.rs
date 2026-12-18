@@ -141,6 +141,10 @@ fn handle_pipe_client(pipe: HANDLE, engine: &MftEngine) {
             let hits = engine.search(&query, limit, &exclude_patterns);
             PipeResponse::ok_hits(hits, start.elapsed().as_secs_f64() * 1000.0)
         }
+        Ok(PipeRequest::SetWatchDirs(dirs)) => {
+            engine.set_watch_dirs(dirs);
+            PipeResponse::ok_status(engine.status(), start.elapsed().as_secs_f64() * 1000.0)
+        }
         Ok(PipeRequest::Reindex) => {
             engine.trigger_reindex();
             PipeResponse::ok_status(engine.status(), start.elapsed().as_secs_f64() * 1000.0)

@@ -1,12 +1,15 @@
 import React, { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import {
   AppWindow,
   ArrowLeft,
   Calculator,
   ChevronRight,
   ClipboardCopy,
+  Code2,
   Copy,
+  Eye,
   FileText,
   Folder,
   FolderOpen,
@@ -20,8 +23,10 @@ import {
   Terminal,
   Trash2,
 } from "lucide-react";
+import { getText, type Lang } from "../i18n";
 import type {
   FileMetaInfo,
+  FilePreview,
   LaunchContext,
   SearchResponse,
   SearchResultItem,
@@ -30,7 +35,9 @@ import type {
 interface Props {
   dark: boolean;
   accentColor: string;
+  language: Lang;
   context: LaunchContext;
+  onContextUpdate: (ctx: LaunchContext) => void;
 }
 
 interface ActionSpec {
@@ -44,15 +51,101 @@ interface ActionSpec {
 const INPUT_BAR_H = 60;
 const STATUS_STRIP_H = 30;
 const ROW_H = 50;
-const ACTION_ROW_H = 38;
-const MAX_WIN_H = 470;
+const ACTION_ROW_H = 36;
+const MAX_WIN_H = 480;
+const NORMAL_W = 640;
+const PREVIEW_W = 960;
 
 function formatCount(n: number): string {
   if (n >= 10_000) return `${(n / 10_000).toFixed(1)}万`;
   return n.toLocaleString();
 }
 
-export const SearchView: React.FC<Props> = ({ dark, accentColor, context }) => {
+/// 高亮文件名中命中的关键词子串或子序列字符
+const HighlightedName: React.FC<{
+  text: string;
+  query: string;
+  accentColor: string;
+}> = ({ text, query, accentColor }) => {
+  const cleanTokens = query
+    .trim()
+    .split(/\s+/)
+    .map((s) => s.toLowerCase())
+    .filter(
+      (s) =>
+        s.length > 0 &&
+        !s.startsWith("!") &&
+        !s.startsWith("f:") &&
+        !s.startsWith("ext:") &&
+        !s.startsWith("size:") &&
+        !s.startsWith("dm:") &&
+        !s.startsWith("a:"),
+    );
+
+  if (cleanTokens.length === 0) return <>{text}</>;
+
+  const lower = text.toLowerCase();
+  const marks = new Array<boolean>(text.length).fill(false);
+
+  for (const tok of cleanTokens) {
+    const pos = lower.indexOf(tok);
+    if (pos >= 0) {
+      for (let i = pos; i < pos + tok.length && i < marks.length; i++) {
+        marks[i] = true;
+      }
+    } else {
+      // 子序列高亮
+      let qi = 0;
+      const positions: number[] = [];
+      for (let i = 0; i < lower.length && qi < tok.length; i++) {
+        if (lower[i] === tok[qi]) {
+          positions.push(i);
+          qi++;
+        }
+      }
+      if (qi === tok.length) {
+        for (const p of positions) marks[p] = true;
+      }
+    }
+  }
+
+  const chunks: { s: string; hl: boolean }[] = [];
+  for (let i = 0; i < text.length; i++) {
+    const hl = marks[i];
+    if (chunks.length > 0 && chunks[chunks.length - 1].hl === hl) {
+      chunks[chunks.length - 1].s += text[i];
+    } else {
+      chunks.push({ s: text[i], hl });
+    }
+  }
+
+  return (
+    <>
+      {chunks.map((c, idx) =>
+        c.hl ? (
+          <span
+            key={idx}
+            style={{ color: accentColor }}
+            className="font-bold underline decoration-current/35 underline-offset-2"
+          >
+            {c.s}
+          </span>
+        ) : (
+          <React.Fragment key={idx}>{c.s}</React.Fragment>
+        ),
+      )}
+    </>
+  );
+};
+
+export const SearchView: React.FC<Props> = ({
+  dark,
+  accentColor,
+  language,
+  context,
+  onContextUpdate,
+}) => {
+  const t = getText(language);
   const [query, setQuery] = useState("");
   const [resp, setResp] = useState<SearchResponse>({
     items: [],
@@ -64,10 +157,28 @@ export const SearchView: React.FC<Props> = ({ dark, accentColor, context }) => {
   const [meta, setMeta] = useState<FileMetaInfo | null>(null);
   const [actionMode, setActionMode] = useState(false);
   const [actionIdx, setActionIdx] = useState(0);
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const [preview, setPreview] = useState<FilePreview | null>(null);
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
   const reqIdRef = useRef(0);
+
+  // 监听智能休眠唤醒事件：<16ms 重置输入框并聚焦！
+  useEffect(() => {
+    const unlistenPromise = listen<LaunchContext>("rustsearch://wake", (ev) => {
+      onContextUpdate(ev.payload);
+      setQuery("");
+      setActionMode(false);
+      setPreviewOpen(false);
+      setPreview(null);
+      setSelected(0);
+      setTimeout(() => inputRef.current?.focus(), 10);
+    });
+    return () => {
+      unlistenPromise.then((fn) => fn()).catch(() => {});
+    };
+  }, [onContextUpdate]);
 
   useEffect(() => {
     inputRef.current?.focus();
@@ -92,14 +203,21 @@ export const SearchView: React.FC<Props> = ({ dark, accentColor, context }) => {
   const showPanel = hasQuery || actionMode;
   const activeItem = resp.items[selected] ?? null;
 
-  // 根据当前内容动态计算窗口高度，底边锚定在屏幕中下方，结果向上平滑展开！
+  const canShowActions = (item: SearchResultItem | null): boolean =>
+    Boolean(
+      item && (item.kind === "file" || item.kind === "dir" || item.kind === "app"),
+    );
+
+  // 动态调整窗口宽高：底边锚定中下方，向上展开列表；按 Tab 开启预览时平滑扩展宽度至 960px
   useEffect(() => {
     let targetH = INPUT_BAR_H;
+    let targetW = NORMAL_W;
+
     if (actionMode && activeItem) {
-      const actionCount = meta?.isExecutable ? 10 : 9;
+      const actionCount = meta?.isExecutable ? 11 : 10;
       targetH = Math.min(
         MAX_WIN_H,
-        INPUT_BAR_H + 58 + actionCount * ACTION_ROW_H + 16,
+        INPUT_BAR_H + 56 + actionCount * ACTION_ROW_H + 16,
       );
     } else if (hasQuery) {
       const rows = Math.max(1, Math.min(resp.items.length, 7));
@@ -107,18 +225,26 @@ export const SearchView: React.FC<Props> = ({ dark, accentColor, context }) => {
         MAX_WIN_H,
         INPUT_BAR_H + STATUS_STRIP_H + rows * ROW_H + 14,
       );
+      if (previewOpen && canShowActions(activeItem)) {
+        targetW = PREVIEW_W;
+        targetH = Math.max(targetH, 420);
+      }
     }
-    invoke("set_search_window_height", { heightDip: targetH }).catch(() => {});
-  }, [hasQuery, actionMode, resp.items.length, activeItem?.id, meta?.isExecutable]);
+    invoke("set_search_window_size", {
+      widthDip: targetW,
+      heightDip: targetH,
+    }).catch(() => {});
+  }, [
+    hasQuery,
+    actionMode,
+    previewOpen,
+    resp.items.length,
+    activeItem?.id,
+    meta?.isExecutable,
+  ]);
 
   useEffect(() => {
-    if (
-      showPanel &&
-      activeItem &&
-      (activeItem.kind === "file" ||
-        activeItem.kind === "dir" ||
-        activeItem.kind === "app")
-    ) {
+    if (showPanel && canShowActions(activeItem) && activeItem) {
       invoke<FileMetaInfo>("get_file_meta", { path: activeItem.path })
         .then(setMeta)
         .catch(() => setMeta(null));
@@ -126,6 +252,17 @@ export const SearchView: React.FC<Props> = ({ dark, accentColor, context }) => {
       setMeta(null);
     }
   }, [showPanel, activeItem?.id]);
+
+  // 实时加载 Quick Look 预览内容
+  useEffect(() => {
+    if (previewOpen && showPanel && !actionMode && canShowActions(activeItem) && activeItem) {
+      invoke<FilePreview>("get_file_preview", { path: activeItem.path })
+        .then(setPreview)
+        .catch(() => setPreview(null));
+    } else {
+      setPreview(null);
+    }
+  }, [previewOpen, showPanel, actionMode, activeItem?.id]);
 
   useEffect(() => {
     const el = listRef.current?.querySelector(`[data-row="${selected}"]`);
@@ -139,6 +276,12 @@ export const SearchView: React.FC<Props> = ({ dark, accentColor, context }) => {
         label: context.dialogMode ? "在文件框中跳转到此项" : "打开",
         hint: "Enter",
         icon: <FolderOpen className="w-4 h-4 text-blue-500" />,
+      },
+      {
+        id: "open_vscode",
+        label: "用 VS Code 打开",
+        hint: "Code",
+        icon: <Code2 className="w-4 h-4 text-sky-500" />,
       },
     ];
     if (meta?.isExecutable) {
@@ -203,11 +346,6 @@ export const SearchView: React.FC<Props> = ({ dark, accentColor, context }) => {
     );
     return list;
   };
-
-  const canShowActions = (item: SearchResultItem | null): boolean =>
-    Boolean(
-      item && (item.kind === "file" || item.kind === "dir" || item.kind === "app"),
-    );
 
   const openItem = (item: SearchResultItem, reveal = false) => {
     invoke("open_result_item", {
@@ -279,7 +417,17 @@ export const SearchView: React.FC<Props> = ({ dark, accentColor, context }) => {
 
     if (e.key === "Escape") {
       e.preventDefault();
-      invoke("close_ui").catch(() => {});
+      if (previewOpen) {
+        setPreviewOpen(false);
+      } else {
+        invoke("close_ui").catch(() => {});
+      }
+      return;
+    }
+
+    if (e.key === "Tab" && showPanel && canShowActions(activeItem)) {
+      e.preventDefault();
+      setPreviewOpen((v) => !v);
       return;
     }
 
@@ -307,6 +455,7 @@ export const SearchView: React.FC<Props> = ({ dark, accentColor, context }) => {
       inputRef.current.selectionStart === query.length
     ) {
       e.preventDefault();
+      setPreviewOpen(false);
       setActionIdx(0);
       setActionMode(true);
       return;
@@ -348,7 +497,7 @@ export const SearchView: React.FC<Props> = ({ dark, accentColor, context }) => {
         </div>
       );
     }
-    if (item.kind === "cmd") {
+    if (item.kind === "cmd" || item.kind === "custom") {
       return (
         <div className="w-7 h-7 rounded-lg flex items-center justify-center bg-violet-500/15 text-violet-500 shrink-0">
           <Terminal className="w-4 h-4" />
@@ -386,7 +535,6 @@ export const SearchView: React.FC<Props> = ({ dark, accentColor, context }) => {
           : "bg-[#f6f8fc]/88 text-zinc-900 border-black/10"
       }`}
     >
-      {/* 向上展开的结果面板 / 动作面板（无输入时完全不渲染，窗口仅为 60px 搜索栏） */}
       {showPanel && (
         <>
           {/* 顶部轻状态栏 */}
@@ -404,7 +552,7 @@ export const SearchView: React.FC<Props> = ({ dark, accentColor, context }) => {
                   <span className="truncate">
                     {meta && meta.exists
                       ? `${meta.extension} · ${meta.sizeDisplay} · ${meta.modifiedDisplay}`
-                      : `NTFS ${formatCount(resp.totalIndexed)} 项 · ${resp.elapsedMs.toFixed(1)} ms`}
+                      : `NTFS ${formatCount(resp.totalIndexed)} · ${resp.elapsedMs.toFixed(1)} ms`}
                   </span>
                 </>
               ) : (
@@ -416,19 +564,28 @@ export const SearchView: React.FC<Props> = ({ dark, accentColor, context }) => {
                   className="flex items-center gap-1 text-amber-500 hover:underline cursor-pointer"
                 >
                   <ShieldAlert className="w-3 h-3 shrink-0" />
-                  <span>索引服务未运行 · 点此安装</span>
+                  <span>{t.search.svcOffline}</span>
                 </button>
               )}
             </div>
             <div className="flex items-center gap-2.5 shrink-0 opacity-85">
-              {canShowActions(activeItem) && !actionMode && <span>→ 动作</span>}
-              <span>↵ {context.dialogMode ? "跳转" : "打开"}</span>
-              {!context.dialogMode && !actionMode && <span>Ctrl+↵ 定位</span>}
+              {canShowActions(activeItem) && !actionMode && (
+                <>
+                  <span>{t.search.previewHint}</span>
+                  <span>{t.search.actionsHint}</span>
+                </>
+              )}
+              <span>
+                {context.dialogMode ? t.search.jumpHint : t.search.openHint}
+              </span>
+              {!context.dialogMode && !actionMode && (
+                <span>{t.search.revealHint}</span>
+              )}
               <span>Esc</span>
             </div>
           </div>
 
-          {/* 结果列表或二级动作菜单 */}
+          {/* 主体：动作菜单 OR (左侧结果列表 + 右侧 Quick Look 预览) */}
           {actionMode && activeItem ? (
             <div className="flex-1 overflow-y-auto p-2 flex flex-col">
               <div
@@ -465,7 +622,7 @@ export const SearchView: React.FC<Props> = ({ dark, accentColor, context }) => {
                     dark ? "text-zinc-400" : "text-zinc-500"
                   }`}
                 >
-                  ← 返回
+                  {t.search.backList}
                 </span>
               </div>
 
@@ -522,110 +679,221 @@ export const SearchView: React.FC<Props> = ({ dark, accentColor, context }) => {
               </div>
             </div>
           ) : (
-            <div ref={listRef} className="flex-1 overflow-y-auto p-1.5 space-y-0.5">
-              {resp.items.length === 0 ? (
-                <div className="h-[48px] flex items-center justify-center text-xs text-zinc-400">
-                  没有找到匹配项（支持 f: 文件夹 / ext:pdf / g 搜索 / 拼音首字母）
-                </div>
-              ) : (
-                resp.items.map((item, idx) => {
-                  const isSel = idx === selected;
-                  return (
-                    <div
-                      key={item.id}
-                      data-row={idx}
-                      onMouseEnter={() => setSelected(idx)}
-                      onClick={() => openItem(item, false)}
-                      className={`relative group flex items-center gap-3 pl-3.5 pr-2.5 py-1.5 rounded-xl cursor-pointer transition-colors ${
-                        isSel
-                          ? dark
-                            ? "bg-white/11 ring-1 ring-white/12"
-                            : "bg-white/95 shadow-2xs ring-1 ring-black/6"
-                          : dark
-                          ? "hover:bg-white/5"
-                          : "hover:bg-white/55"
-                      }`}
-                    >
-                      {isSel && (
-                        <span
-                          className="absolute left-1 top-1/2 -translate-y-1/2 w-[3px] h-5 rounded-full"
-                          style={{ backgroundColor: accentColor }}
-                        />
-                      )}
-
-                      {renderIcon(item)}
-
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5">
+            <div className="flex-1 min-h-0 flex">
+              {/* 左侧结果列表 */}
+              <div
+                ref={listRef}
+                className="flex-1 min-w-0 overflow-y-auto p-1.5 space-y-0.5"
+              >
+                {resp.items.length === 0 ? (
+                  <div className="h-[48px] flex items-center justify-center text-xs text-zinc-400 px-3 text-center">
+                    {t.search.noMatch}
+                  </div>
+                ) : (
+                  resp.items.map((item, idx) => {
+                    const isSel = idx === selected;
+                    return (
+                      <div
+                        key={item.id}
+                        data-row={idx}
+                        onMouseEnter={() => setSelected(idx)}
+                        onClick={() => openItem(item, false)}
+                        className={`relative group flex items-center gap-3 pl-3.5 pr-2.5 py-1.5 rounded-xl cursor-pointer transition-colors ${
+                          isSel
+                            ? dark
+                              ? "bg-white/11 ring-1 ring-white/12"
+                              : "bg-white/95 shadow-2xs ring-1 ring-black/6"
+                            : dark
+                            ? "hover:bg-white/5"
+                            : "hover:bg-white/55"
+                        }`}
+                      >
+                        {isSel && (
                           <span
-                            className={`text-[13.5px] font-semibold truncate ${
-                              dark ? "text-zinc-100" : "text-zinc-900"
+                            className="absolute left-1 top-1/2 -translate-y-1/2 w-[3px] h-5 rounded-full"
+                            style={{ backgroundColor: accentColor }}
+                          />
+                        )}
+
+                        {renderIcon(item)}
+
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5">
+                            <span
+                              className={`text-[13.5px] font-semibold truncate ${
+                                dark ? "text-zinc-100" : "text-zinc-900"
+                              }`}
+                            >
+                              <HighlightedName
+                                text={item.name}
+                                query={query}
+                                accentColor={accentColor}
+                              />
+                            </span>
+                            {item.isFavorite && (
+                              <Star className="w-3.5 h-3.5 text-amber-400 fill-amber-400 shrink-0" />
+                            )}
+                            {item.kind === "app" && (
+                              <span className="px-1.5 py-0.2 text-[10px] font-medium rounded bg-blue-500/15 text-blue-500 shrink-0">
+                                {t.search.appTag}
+                              </span>
+                            )}
+                            {item.kind === "web" && (
+                              <span className="px-1.5 py-0.2 text-[10px] font-medium rounded bg-sky-500/15 text-sky-500 shrink-0">
+                                {t.search.webTag}
+                              </span>
+                            )}
+                            {item.kind === "cmd" && (
+                              <span className="px-1.5 py-0.2 text-[10px] font-medium rounded bg-violet-500/15 text-violet-500 shrink-0">
+                                {t.search.cmdTag}
+                              </span>
+                            )}
+                            {item.kind === "custom" && (
+                              <span className="px-1.5 py-0.2 text-[10px] font-medium rounded bg-fuchsia-500/15 text-fuchsia-500 shrink-0">
+                                {t.search.customTag}
+                              </span>
+                            )}
+                            {item.kind === "calc" && (
+                              <span className="px-1.5 py-0.2 text-[10px] font-medium rounded bg-emerald-500/15 text-emerald-500 shrink-0">
+                                {t.search.calcTag}
+                              </span>
+                            )}
+                          </div>
+                          <div
+                            className={`text-[11px] truncate ${
+                              dark ? "text-zinc-400" : "text-zinc-500"
                             }`}
                           >
-                            {item.name}
-                          </span>
-                          {item.isFavorite && (
-                            <Star className="w-3.5 h-3.5 text-amber-400 fill-amber-400 shrink-0" />
-                          )}
-                          {item.kind === "app" && (
-                            <span className="px-1.5 py-0.2 text-[10px] font-medium rounded bg-blue-500/15 text-blue-500 shrink-0">
-                              应用
-                            </span>
-                          )}
-                          {item.kind === "web" && (
-                            <span className="px-1.5 py-0.2 text-[10px] font-medium rounded bg-sky-500/15 text-sky-500 shrink-0">
-                              网页
-                            </span>
-                          )}
-                          {item.kind === "cmd" && (
-                            <span className="px-1.5 py-0.2 text-[10px] font-medium rounded bg-violet-500/15 text-violet-500 shrink-0">
-                              命令
-                            </span>
-                          )}
-                          {item.kind === "calc" && (
-                            <span className="px-1.5 py-0.2 text-[10px] font-medium rounded bg-emerald-500/15 text-emerald-500 shrink-0">
-                              计算器
-                            </span>
-                          )}
+                            {item.subtitle}
+                          </div>
                         </div>
-                        <div
-                          className={`text-[11px] truncate ${
-                            dark ? "text-zinc-400" : "text-zinc-500"
-                          }`}
-                        >
-                          {item.subtitle}
-                        </div>
-                      </div>
 
-                      {isSel && canShowActions(item) && (
-                        <button
-                          type="button"
-                          title="打开动作菜单 (→)"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setActionIdx(0);
-                            setActionMode(true);
-                          }}
-                          className={`flex items-center gap-0.5 px-2 py-1 rounded-lg text-[11px] font-medium transition cursor-pointer shrink-0 ${
-                            dark
-                              ? "bg-white/10 text-zinc-200 hover:bg-white/18"
-                              : "bg-black/5 text-zinc-600 hover:bg-black/10"
-                          }`}
-                        >
-                          <span>动作</span>
-                          <ChevronRight className="w-3.5 h-3.5" />
-                        </button>
-                      )}
+                        {isSel && canShowActions(item) && (
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              title="Quick Look 预览 (Tab)"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setPreviewOpen((v) => !v);
+                              }}
+                              className={`p-1.5 rounded-lg transition cursor-pointer ${
+                                previewOpen
+                                  ? "bg-blue-500/20 text-blue-500"
+                                  : dark
+                                  ? "bg-white/8 text-zinc-300 hover:bg-white/15"
+                                  : "bg-black/5 text-zinc-600 hover:bg-black/10"
+                              }`}
+                            >
+                              <Eye className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              title="打开动作菜单 (→)"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setPreviewOpen(false);
+                                setActionIdx(0);
+                                setActionMode(true);
+                              }}
+                              className={`flex items-center gap-0.5 px-2 py-1 rounded-lg text-[11px] font-medium transition cursor-pointer ${
+                                dark
+                                  ? "bg-white/10 text-zinc-200 hover:bg-white/18"
+                                  : "bg-black/5 text-zinc-600 hover:bg-black/10"
+                              }`}
+                            >
+                              <span>{t.search.actionsTitle}</span>
+                              <ChevronRight className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+
+              {/* 右侧 Quick Look 快速预览面板 (Tab 切换) */}
+              {previewOpen && canShowActions(activeItem) && (
+                <div
+                  className={`w-[340px] shrink-0 border-l flex flex-col overflow-hidden ${
+                    dark
+                      ? "border-white/10 bg-black/25"
+                      : "border-black/8 bg-white/75"
+                  }`}
+                >
+                  <div
+                    className={`px-3 py-2 border-b ${
+                      dark ? "border-white/8" : "border-black/6"
+                    }`}
+                  >
+                    <div className="text-xs font-semibold truncate">
+                      {preview?.title || activeItem?.name}
                     </div>
-                  );
-                })
+                    <div
+                      className={`text-[10.5px] truncate mt-0.5 ${
+                        dark ? "text-zinc-400" : "text-zinc-500"
+                      }`}
+                    >
+                      {preview?.subtitle || "加载预览中..."}
+                    </div>
+                  </div>
+                  <div className="flex-1 overflow-auto p-3">
+                    {preview?.kind === "image" && preview.dataUrl && (
+                      <div className="h-full flex items-center justify-center">
+                        <img
+                          src={preview.dataUrl}
+                          alt={preview.title}
+                          className="max-h-full max-w-full rounded-lg object-contain shadow-xs"
+                        />
+                      </div>
+                    )}
+                    {preview?.kind === "text" && preview.text !== null && (
+                      <pre
+                        className={`text-[11px] leading-relaxed font-mono whitespace-pre-wrap break-all ${
+                          dark ? "text-zinc-200" : "text-zinc-800"
+                        }`}
+                      >
+                        {preview.text}
+                        {preview.truncated ? "\n\n... (已截断，仅预览前 16 KB)" : ""}
+                      </pre>
+                    )}
+                    {preview?.kind === "dir" && (
+                      <div className="space-y-1">
+                        {preview.dirEntries.length === 0 ? (
+                          <div className="text-xs text-zinc-400">空文件夹</div>
+                        ) : (
+                          preview.dirEntries.map((ent) => (
+                            <div
+                              key={ent.name}
+                              className="flex items-center gap-2 text-xs py-0.5 truncate"
+                            >
+                              {ent.isDir ? (
+                                <Folder className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                              ) : (
+                                <FileText className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                              )}
+                              <span className="truncate">{ent.name}</span>
+                            </div>
+                          ))
+                        )}
+                      </div>
+                    )}
+                    {preview?.kind === "unsupported" && (
+                      <div className="h-full flex flex-col items-center justify-center text-center text-xs text-zinc-400 gap-2">
+                        <FileText className="w-8 h-8 opacity-40" />
+                        <span>{preview.subtitle}</span>
+                      </div>
+                    )}
+                  </div>
+                </div>
               )}
             </div>
           )}
         </>
       )}
 
-      {/* 底部锚定的紧凑搜索栏（始终固定在屏幕中下方，不会上下跳动） */}
+      {/* 底部锚定的紧凑搜索栏 */}
       <div
         className={`h-[60px] shrink-0 flex items-center gap-3 px-4 ${
           showPanel
@@ -648,8 +916,8 @@ export const SearchView: React.FC<Props> = ({ dark, accentColor, context }) => {
           spellCheck={false}
           placeholder={
             context.dialogMode
-              ? "搜索全盘文件或文件夹，回车跳转当前文件框..."
-              : "RustSearch · 搜文件 / 应用 / 拼音 / 网页 (g bd gh) / 算式..."
+              ? t.search.dialogPlaceholder
+              : t.search.placeholder
           }
           className={`flex-1 bg-transparent outline-none text-[16px] font-medium ${
             dark
@@ -663,7 +931,7 @@ export const SearchView: React.FC<Props> = ({ dark, accentColor, context }) => {
             className="px-2 py-0.5 text-[11px] font-semibold rounded-md text-white shrink-0"
             style={{ backgroundColor: accentColor }}
           >
-            文件框直达
+            {t.search.dialogBadge}
           </span>
         ) : (
           !showPanel &&
@@ -681,7 +949,7 @@ export const SearchView: React.FC<Props> = ({ dark, accentColor, context }) => {
 
         <button
           type="button"
-          title="打开设置"
+          title="Settings"
           onClick={() => invoke("open_settings_from_search").catch(() => {})}
           className={`p-1.5 rounded-lg transition-colors cursor-pointer shrink-0 ${
             dark

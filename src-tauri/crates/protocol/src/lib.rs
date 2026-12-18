@@ -15,6 +15,7 @@ pub enum PipeRequest {
         #[serde(default)]
         exclude_patterns: Vec<String>,
     },
+    SetWatchDirs(Vec<String>),
     Reindex,
 }
 
@@ -32,8 +33,10 @@ pub struct ServiceStatus {
     pub ready: bool,
     pub scanning: bool,
     pub total_entries: usize,
+    pub extra_entries: usize,
     pub volumes: Vec<VolumeStat>,
     pub last_scan_ms: u64,
+    pub loaded_from_snapshot: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
