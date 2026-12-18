@@ -10,6 +10,8 @@ const DEFAULT_CONFIG: AppConfig = {
   doubleCtrlEnabled: true,
   doubleCtrlMs: 380,
   dialogDockEnabled: true,
+  quickSwitchAutoFollow: true,
+  dialogMiddleClickMenu: true,
   terminalCtrlG: true,
   maxResults: 24,
   excludePatterns: ["\\$recycle.bin\\", "\\windows\\winsxs\\"],

@@ -1,14 +1,17 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_CONTROL, VK_LCONTROL, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RWIN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, PostMessageW, SetWindowsHookExW, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT,
-    WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_MBUTTONDOWN,
+    WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
+
+use crate::dialog::get_visible_window_rect;
 
 const VK_F: u32 = b'F' as u32;
 const VK_G: u32 = b'G' as u32;
@@ -18,10 +21,13 @@ static MSG_OPEN_SEARCH: AtomicU32 = AtomicU32::new(0);
 static MSG_DIALOG_QUICK_SWITCH: AtomicU32 = AtomicU32::new(0);
 static MSG_DIALOG_SEARCH: AtomicU32 = AtomicU32::new(0);
 static MSG_TERMINAL_QUICK_CD: AtomicU32 = AtomicU32::new(0);
+static MSG_DIALOG_QUICK_MENU: AtomicU32 = AtomicU32::new(0);
 
 static DOUBLE_CTRL_ENABLED: AtomicBool = AtomicBool::new(true);
 static DOUBLE_CTRL_WINDOW_MS: AtomicU64 = AtomicU64::new(380);
 static DIALOG_ACTIVE: AtomicBool = AtomicBool::new(false);
+static ACTIVE_DIALOG_HWND: AtomicU64 = AtomicU64::new(0);
+static DIALOG_MIDDLE_CLICK_ENABLED: AtomicBool = AtomicBool::new(true);
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 // 双击 Ctrl 状态机（完全无锁，零阻塞）
@@ -36,13 +42,19 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-pub struct KeyboardHookGuard(HHOOK);
+pub struct InputHooksGuard {
+    kb: HHOOK,
+    mouse: HHOOK,
+}
 
-impl Drop for KeyboardHookGuard {
+impl Drop for InputHooksGuard {
     fn drop(&mut self) {
-        if !self.0.is_invalid() {
-            unsafe {
-                let _ = UnhookWindowsHookEx(self.0);
+        unsafe {
+            if !self.kb.is_invalid() {
+                let _ = UnhookWindowsHookEx(self.kb);
+            }
+            if !self.mouse.is_invalid() {
+                let _ = UnhookWindowsHookEx(self.mouse);
             }
         }
     }
@@ -53,29 +65,40 @@ pub fn set_double_ctrl_config(enabled: bool, window_ms: u32) {
     DOUBLE_CTRL_WINDOW_MS.store(window_ms as u64, Ordering::Relaxed);
 }
 
-pub fn set_dialog_active(active: bool) {
+pub fn set_dialog_middle_click_enabled(enabled: bool) {
+    DIALOG_MIDDLE_CLICK_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+pub fn set_dialog_active(active: bool, dialog_hwnd: HWND) {
     DIALOG_ACTIVE.store(active, Ordering::Relaxed);
+    ACTIVE_DIALOG_HWND.store(if active { dialog_hwnd.0 as u64 } else { 0 }, Ordering::Relaxed);
 }
 
 pub fn set_terminal_active(active: bool) {
     TERMINAL_ACTIVE.store(active, Ordering::Relaxed);
 }
 
-pub fn install_hook(
+pub fn install_hooks(
     daemon_hwnd: HWND,
     wm_open_search: u32,
     wm_dialog_quick_switch: u32,
     wm_dialog_search: u32,
     wm_terminal_quick_cd: u32,
-) -> Option<KeyboardHookGuard> {
+    wm_dialog_quick_menu: u32,
+) -> Option<InputHooksGuard> {
     TARGET_DAEMON_HWND.store(daemon_hwnd.0 as u64, Ordering::SeqCst);
     MSG_OPEN_SEARCH.store(wm_open_search, Ordering::SeqCst);
     MSG_DIALOG_QUICK_SWITCH.store(wm_dialog_quick_switch, Ordering::SeqCst);
     MSG_DIALOG_SEARCH.store(wm_dialog_search, Ordering::SeqCst);
     MSG_TERMINAL_QUICK_CD.store(wm_terminal_quick_cd, Ordering::SeqCst);
+    MSG_DIALOG_QUICK_MENU.store(wm_dialog_quick_menu, Ordering::SeqCst);
 
-    unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_ll_proc), None, 0).ok() }
-        .map(KeyboardHookGuard)
+    let kb = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_ll_proc), None, 0) }
+        .unwrap_or_default();
+    let mouse = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_ll_proc), None, 0) }
+        .unwrap_or_default();
+
+    Some(InputHooksGuard { kb, mouse })
 }
 
 unsafe extern "system" fn kb_ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -85,7 +108,7 @@ unsafe extern "system" fn kb_ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
         let vk = kb.vkCode;
         let is_ctrl_key = vk == VK_LCONTROL.0 as u32 || vk == VK_RCONTROL.0 as u32;
 
-        // 1. 双击 Ctrl 状态机（忽略长按自动重复，忽略 Ctrl+C / Ctrl+V / Ctrl+G 等组合键）
+        // 1. 双击 Ctrl 状态机
         if DOUBLE_CTRL_ENABLED.load(Ordering::Relaxed) {
             match msg {
                 WM_KEYDOWN | WM_SYSKEYDOWN => {
@@ -144,6 +167,30 @@ unsafe extern "system" fn kb_ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                 } else if TERMINAL_ACTIVE.load(Ordering::Relaxed) && vk == VK_G {
                     OTHER_KEY_DURING_CTRL.store(true, Ordering::Relaxed);
                     post_to_daemon(MSG_TERMINAL_QUICK_CD.load(Ordering::Relaxed));
+                    return LRESULT(1);
+                }
+            }
+        }
+    }
+
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+/// 仅当文件对话框激活且鼠标中键点击在对话框区域内时，弹出 Listary 同款快捷目录菜单。
+unsafe extern "system" fn mouse_ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0
+        && wparam.0 as u32 == WM_MBUTTONDOWN
+        && DIALOG_ACTIVE.load(Ordering::Relaxed)
+        && DIALOG_MIDDLE_CLICK_ENABLED.load(Ordering::Relaxed)
+    {
+        let dlg_raw = ACTIVE_DIALOG_HWND.load(Ordering::Relaxed);
+        if dlg_raw != 0 {
+            let ms = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+            let pt: POINT = ms.pt;
+            let dlg = HWND(dlg_raw as *mut _);
+            if let Some(rc) = get_visible_window_rect(dlg) {
+                if pt.x >= rc.left && pt.x <= rc.right && pt.y >= rc.top && pt.y <= rc.bottom {
+                    post_to_daemon(MSG_DIALOG_QUICK_MENU.load(Ordering::Relaxed));
                     return LRESULT(1);
                 }
             }

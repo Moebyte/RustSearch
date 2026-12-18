@@ -26,6 +26,8 @@ pub struct AppConfig {
     pub double_ctrl_enabled: bool,
     pub double_ctrl_ms: u32,
     pub dialog_dock_enabled: bool,
+    pub quick_switch_auto_follow: bool,
+    pub dialog_middle_click_menu: bool,
     pub terminal_ctrl_g: bool,
     pub max_results: usize,
     pub exclude_patterns: Vec<String>,
@@ -82,6 +84,8 @@ impl Default for AppConfig {
             double_ctrl_enabled: true,
             double_ctrl_ms: 380,
             dialog_dock_enabled: true,
+            quick_switch_auto_follow: true,
+            dialog_middle_click_menu: true,
             terminal_ctrl_g: true,
             max_results: 24,
             exclude_patterns: vec![

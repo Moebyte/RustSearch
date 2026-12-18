@@ -16,6 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 #[derive(Debug, Clone)]
 pub struct ExplorerTab {
+    pub top_hwnd: HWND,
     pub is_active_tab: bool,
     pub z_order: usize,
     pub path: PathBuf,
@@ -52,6 +53,13 @@ pub fn get_class_name(hwnd: HWND) -> String {
 pub fn is_explorer_window(hwnd: HWND) -> bool {
     let class = get_class_name(hwnd);
     class == "CabinetWClass" || class == "ExploreWClass"
+}
+
+pub fn get_active_path_for_explorer(target_top_hwnd: HWND) -> Option<PathBuf> {
+    let tabs = get_explorer_tabs().ok()?;
+    tabs.into_iter()
+        .find(|t| t.top_hwnd == target_top_hwnd && t.is_active_tab)
+        .map(|t| t.path)
 }
 
 pub fn get_explorer_tabs() -> windows::core::Result<Vec<ExplorerTab>> {
@@ -129,6 +137,7 @@ pub fn get_explorer_tabs() -> windows::core::Result<Vec<ExplorerTab>> {
         let z_order = *z_orders.get(&(top_hwnd.0 as usize)).unwrap_or(&usize::MAX);
 
         tabs.push(ExplorerTab {
+            top_hwnd,
             is_active_tab,
             z_order,
             path,

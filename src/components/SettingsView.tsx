@@ -375,6 +375,34 @@ export const SettingsView: React.FC<Props> = ({
 
                 <div className="flex items-center justify-between gap-4">
                   <div>
+                    <div className="text-sm font-medium">Quick Switch：点资源管理器自动跳转文件框</div>
+                    <div className={`text-xs mt-0.5 ${dark ? "text-zinc-400" : "text-zinc-500"}`}>
+                      保存/打开框激活时，鼠标点一下任意资源管理器窗口即自动跳转并切回（2 秒内再点可自由进子目录）
+                    </div>
+                  </div>
+                  <FluentToggle
+                    checked={config.quickSwitchAutoFollow}
+                    onChange={(v) => updateConfig({ quickSwitchAutoFollow: v })}
+                    accentColor={accentColor}
+                  />
+                </div>
+
+                <div className="flex items-center justify-between gap-4">
+                  <div>
+                    <div className="text-sm font-medium">文件对话框内鼠标中键弹出快捷菜单</div>
+                    <div className={`text-xs mt-0.5 ${dark ? "text-zinc-400" : "text-zinc-500"}`}>
+                      在打开/保存对话框任意位置按鼠标中键，弹出当前文件夹、收藏夹与最近目录菜单一键跳转
+                    </div>
+                  </div>
+                  <FluentToggle
+                    checked={config.dialogMiddleClickMenu}
+                    onChange={(v) => updateConfig({ dialogMiddleClickMenu: v })}
+                    accentColor={accentColor}
+                  />
+                </div>
+
+                <div className="flex items-center justify-between gap-4">
+                  <div>
                     <div className="text-sm font-medium">终端窗口按 Ctrl+G 自动 cd</div>
                     <div className={`text-xs mt-0.5 ${dark ? "text-zinc-400" : "text-zinc-500"}`}>
                       在 Windows Terminal / PowerShell / CMD 中按 Ctrl+G 自动跳转到当前资源管理器目录

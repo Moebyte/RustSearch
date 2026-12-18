@@ -6,7 +6,7 @@
 //! - Native Shell Icon Cache, Web Search Keywords, System Commands, File Actions (CF_HDROP, Recycle, Properties, RunAs, Open Terminal)
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -14,10 +14,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, RwLock};
-use windows::core::w;
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT,
-    WPARAM,
+    POINT, WPARAM,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -29,13 +29,16 @@ use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW,
-    GetForegroundWindow, GetMessageW, GetWindowLongPtrW, PostMessageW, PostQuitMessage,
-    RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow,
+    AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyMenu, DispatchMessageW, FindWindowW, GetCursorPos, GetForegroundWindow, GetMessageW,
+    GetWindowLongPtrW, IsWindow, IsWindowVisible, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TrackPopupMenuEx,
     TranslateMessage, ASFW_ANY, EVENT_OBJECT_DESTROY, EVENT_OBJECT_LOCATIONCHANGE,
-    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZESTART, GWLP_USERDATA, MSG, OBJID_WINDOW,
-    SW_RESTORE, WINDOW_EX_STYLE, WINDOW_STYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
-    WM_APP, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
+    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZESTART, GWLP_USERDATA, MF_DISABLED, MF_GRAYED,
+    MF_SEPARATOR, MF_STRING, MSG, OBJID_WINDOW, SW_RESTORE, TPM_LEFTALIGN, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TPM_TOPALIGN, WINDOW_EX_STYLE, WINDOW_STYLE, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_APP, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
+    WNDCLASSW,
 };
 
 use crate::actions;
@@ -43,7 +46,7 @@ use crate::apps::{try_eval_calc, LocalCatalog, SearchResultItem};
 use crate::config::AppConfig;
 use crate::dialog::{find_file_dialog_edit, switch_file_dialog_dir, switch_file_dialog_to_file};
 use crate::dock_bar;
-use crate::explorer::get_explorer_tabs;
+use crate::explorer::{get_active_path_for_explorer, get_explorer_tabs, is_explorer_window};
 use crate::icon_cache::IconCache;
 use crate::ipc::{generate_session_token, spawn_ipc_server, IpcCommand, RuntimeInfo, SearchResponse};
 use crate::keyboard;
@@ -60,6 +63,18 @@ const WM_DIALOG_QUICK_SWITCH: u32 = WM_APP + 21;
 const WM_DIALOG_SEARCH: u32 = WM_APP + 22;
 const WM_OPEN_SETTINGS_MSG: u32 = WM_APP + 23;
 const WM_TERMINAL_QUICK_CD: u32 = WM_APP + 24;
+const WM_DIALOG_QUICK_MENU: u32 = WM_APP + 25;
+const WM_AUTO_FOLLOW_SWITCH: u32 = WM_APP + 26;
+
+#[derive(Default)]
+struct AutoFollowState {
+    active_dialog: Option<(HWND, HWND)>,
+    last_auto_switch: Option<(Instant, HWND)>,
+    browsing_explorer: Option<(HWND, HWND, HWND)>, // (dialog, edit, explorer)
+    pending_switch: Option<(HWND, HWND, HWND)>,    // (dialog, edit, explorer)
+}
+
+unsafe impl Send for AutoFollowState {}
 
 struct SingleInstanceGuard(HANDLE);
 impl Drop for SingleInstanceGuard {
@@ -91,7 +106,9 @@ struct SharedCore {
     ipc_port: u16,
     ipc_token: String,
     dock_enabled: AtomicBool,
+    quick_switch_auto_follow: AtomicBool,
     terminal_ctrl_g: AtomicBool,
+    auto_follow: Mutex<AutoFollowState>,
 }
 
 static GLOBAL_CORE: OnceLock<Arc<SharedCore>> = OnceLock::new();
@@ -210,6 +227,7 @@ pub fn run_daemon() {
         initial_config.double_ctrl_enabled,
         initial_config.double_ctrl_ms,
     );
+    keyboard::set_dialog_middle_click_enabled(initial_config.dialog_middle_click_menu);
 
     let token = generate_session_token();
     let core_holder: Arc<Mutex<Option<Arc<SharedCore>>>> = Arc::new(Mutex::new(None));
@@ -226,7 +244,9 @@ pub fn run_daemon() {
 
     let core = Arc::new(SharedCore {
         dock_enabled: AtomicBool::new(initial_config.dialog_dock_enabled),
+        quick_switch_auto_follow: AtomicBool::new(initial_config.quick_switch_auto_follow),
         terminal_ctrl_g: AtomicBool::new(initial_config.terminal_ctrl_g),
+        auto_follow: Mutex::new(AutoFollowState::default()),
         config: RwLock::new(initial_config),
         catalog: LocalCatalog::new(),
         icons: IconCache::new(),
@@ -286,12 +306,13 @@ pub fn run_daemon() {
             wnd_data.as_mut() as *mut DaemonWndData as isize,
         );
 
-        let _kb_guard = keyboard::install_hook(
+        let _kb_guard = keyboard::install_hooks(
             daemon_hwnd,
             WM_OPEN_SEARCH,
             WM_DIALOG_QUICK_SWITCH,
             WM_DIALOG_SEARCH,
             WM_TERMINAL_QUICK_CD,
+            WM_DIALOG_QUICK_MENU,
         );
         let win_hooks = install_win_event_hooks();
 
@@ -364,8 +385,13 @@ unsafe extern "system" fn win_event_proc(
             if id_object == OBJID_WINDOW.0 {
                 if let Some((dlg, _)) = dock_bar::tracked_dialog() {
                     if hwnd == dlg {
-                        keyboard::set_dialog_active(false);
+                        keyboard::set_dialog_active(false, HWND::default());
                         dock_bar::hide();
+                        if let Some(core) = GLOBAL_CORE.get() {
+                            let mut af = core.auto_follow.lock();
+                            af.active_dialog = None;
+                            af.browsing_explorer = None;
+                        }
                     }
                 }
             }
@@ -383,18 +409,80 @@ fn sync_foreground_state(fg: HWND) {
         return;
     };
 
-    if core.dock_enabled.load(Ordering::Relaxed) {
-        if let Some(edit_hwnd) = find_file_dialog_edit(fg) {
-            keyboard::set_terminal_active(false);
-            keyboard::set_dialog_active(true);
+    if let Some(edit_hwnd) = find_file_dialog_edit(fg) {
+        keyboard::set_terminal_active(false);
+        keyboard::set_dialog_active(true, fg);
+
+        // 若用户刚从该对话框切去资源管理器浏览了子目录，切回对话框时自动跳到最新浏览的目录
+        let return_exp = {
+            let mut af = core.auto_follow.lock();
+            af.active_dialog = Some((fg, edit_hwnd));
+            match af.browsing_explorer.take() {
+                Some((d, _, exp)) if d == fg => Some(exp),
+                _ => None,
+            }
+        };
+        if let Some(exp_hwnd) = return_exp {
+            if core.quick_switch_auto_follow.load(Ordering::Relaxed) {
+                if let Some(path) = get_active_path_for_explorer(exp_hwnd) {
+                    let _ = switch_file_dialog_dir(fg, edit_hwnd, &path);
+                }
+            }
+        }
+
+        if core.dock_enabled.load(Ordering::Relaxed) {
             let cfg = core.config.read().clone();
             let recent_dirs = core.catalog.recent_dirs(6);
             dock_bar::attach_to_dialog(fg, edit_hwnd, &cfg.theme, cfg.favorites, recent_dirs);
-            return;
         }
+        return;
     }
 
-    keyboard::set_dialog_active(false);
+    // Listary 封神 Quick Switch：文件对话框开启期间点击了任意资源管理器窗口 -> 自动跳转并切回对话框！
+    // 若 2 秒内再次点击同一资源管理器，则放行让用户自由浏览子目录，待切回对话框时自动同步新目录。
+    if core.quick_switch_auto_follow.load(Ordering::Relaxed) && is_explorer_window(fg) {
+        let mut af = core.auto_follow.lock();
+        if let Some((dlg, edit)) = af.active_dialog.take() {
+            let dlg_alive = unsafe { IsWindow(dlg).as_bool() && IsWindowVisible(dlg).as_bool() };
+            if dlg_alive {
+                let recently_switched = af
+                    .last_auto_switch
+                    .map(|(t, last_exp)| {
+                        last_exp == fg && t.elapsed() < Duration::from_millis(2000)
+                    })
+                    .unwrap_or(false);
+
+                if recently_switched {
+                    // 第二次点击同一资源管理器：不抢焦点，允许用户点进子目录，切回时自动同步
+                    af.browsing_explorer = Some((dlg, edit, fg));
+                } else {
+                    af.pending_switch = Some((dlg, edit, fg));
+                    af.last_auto_switch = Some((Instant::now(), fg));
+                    let dhwnd = core.daemon_hwnd.load(Ordering::SeqCst);
+                    if dhwnd != 0 {
+                        // 稍等 90ms 让资源管理器完成点击标签页切换，再读取其激活目录并切回对话框
+                        thread::spawn(move || {
+                            thread::sleep(Duration::from_millis(90));
+                            unsafe {
+                                let _ = PostMessageW(
+                                    HWND(dhwnd as *mut _),
+                                    WM_AUTO_FOLLOW_SWITCH,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                        });
+                    }
+                }
+            }
+        }
+    } else {
+        let mut af = core.auto_follow.lock();
+        af.active_dialog = None;
+        af.browsing_explorer = None;
+    }
+
+    keyboard::set_dialog_active(false, HWND::default());
     dock_bar::hide();
 
     let is_term = core.terminal_ctrl_g.load(Ordering::Relaxed) && actions::is_terminal_window(fg);
@@ -439,6 +527,22 @@ unsafe extern "system" fn daemon_wnd_proc(
                     actions::send_cd_to_terminal(&tab.path);
                 }
             }
+            LRESULT(0)
+        }
+        WM_AUTO_FOLLOW_SWITCH => {
+            let pending = data.core.auto_follow.lock().pending_switch.take();
+            if let Some((dlg, edit, exp)) = pending {
+                if IsWindow(dlg).as_bool() && IsWindowVisible(dlg).as_bool() {
+                    if let Some(path) = get_active_path_for_explorer(exp) {
+                        let _ = switch_file_dialog_dir(dlg, edit, &path);
+                        let _ = SetForegroundWindow(dlg);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_DIALOG_QUICK_MENU => {
+            show_dialog_quick_menu(hwnd, &data.core);
             LRESULT(0)
         }
         WM_OPEN_SETTINGS_MSG => {
@@ -503,6 +607,115 @@ fn post_open_settings(core: &Arc<SharedCore>) {
     }
 }
 
+/// 在文件对话框内点击鼠标中键时，在光标处弹出原生快捷跳转菜单（当前资源管理器 + 收藏夹 + 最近目录 + 全盘搜索）。
+unsafe fn show_dialog_quick_menu(daemon_hwnd: HWND, core: &Arc<SharedCore>) {
+    let target_dlg = core
+        .auto_follow
+        .lock()
+        .active_dialog
+        .or_else(dock_bar::tracked_dialog);
+    let Some((dlg, edit)) = target_dlg else {
+        return;
+    };
+
+    let Ok(hmenu) = CreatePopupMenu() else {
+        return;
+    };
+
+    let mut entries: Vec<(PathBuf, bool)> = Vec::new();
+    let mut next_id: usize = 2001;
+    const CMD_MENU_SEARCH_ALL: usize = 1999;
+
+    let append_label = |menu, flags, id, text: &str| {
+        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let _ = AppendMenuW(menu, flags, id, PCWSTR(wide.as_ptr()));
+    };
+
+    // 1. 当前打开的资源管理器标签页
+    let tabs = get_explorer_tabs().unwrap_or_default();
+    if !tabs.is_empty() {
+        append_label(hmenu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, "当前打开的资源管理器");
+        for tab in tabs.into_iter().take(8) {
+            let label = format!("📂 {}   —   {}", tab.folder_name(), tab.path.display());
+            append_label(hmenu, MF_STRING, next_id, &label);
+            entries.push((tab.path, true));
+            next_id += 1;
+        }
+    }
+
+    // 2. 收藏夹
+    let favs = core.config.read().favorites.clone();
+    if !favs.is_empty() {
+        if !entries.is_empty() {
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+        }
+        append_label(hmenu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, "★ 收藏夹");
+        for fav in favs.into_iter().take(8) {
+            let label = format!("★ {}   —   {}", fav.name, fav.path);
+            append_label(hmenu, MF_STRING, next_id, &label);
+            entries.push((PathBuf::from(fav.path), fav.is_dir));
+            next_id += 1;
+        }
+    }
+
+    // 3. 最近目录
+    let recent = core.catalog.recent_dirs(6);
+    if !recent.is_empty() {
+        if !entries.is_empty() {
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+        }
+        append_label(hmenu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, "最近目录");
+        for dir in recent {
+            let name = dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| dir.to_string_lossy().into_owned());
+            let label = format!("🕒 {}   —   {}", name, dir.display());
+            append_label(hmenu, MF_STRING, next_id, &label);
+            entries.push((dir, true));
+            next_id += 1;
+        }
+    }
+
+    if !entries.is_empty() {
+        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+    }
+    append_label(hmenu, MF_STRING, CMD_MENU_SEARCH_ALL, "🔍 搜索全盘文件 (Ctrl+F)");
+
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    let _ = SetForegroundWindow(daemon_hwnd);
+
+    let chosen = TrackPopupMenuEx(
+        hmenu,
+        (TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_RIGHTBUTTON).0,
+        pt.x,
+        pt.y,
+        daemon_hwnd,
+        None,
+    );
+    let _ = PostMessageW(daemon_hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+    let _ = DestroyMenu(hmenu);
+
+    let cmd_id = chosen.0 as usize;
+    if cmd_id == CMD_MENU_SEARCH_ALL {
+        core.open_search_ui(Some((dlg, edit)));
+        return;
+    }
+
+    let _ = SetForegroundWindow(dlg);
+    if cmd_id >= 2001 {
+        if let Some((path, is_dir)) = entries.get(cmd_id - 2001) {
+            if *is_dir {
+                let _ = switch_file_dialog_dir(dlg, edit, path);
+            } else {
+                let _ = switch_file_dialog_to_file(dlg, edit, path);
+            }
+        }
+    }
+}
+
 fn handle_ipc_command(
     core: &Arc<SharedCore>,
     cmd: IpcCommand,
@@ -521,8 +734,11 @@ fn handle_ipc_command(
             }
             next.save()?;
             keyboard::set_double_ctrl_config(next.double_ctrl_enabled, next.double_ctrl_ms);
+            keyboard::set_dialog_middle_click_enabled(next.dialog_middle_click_menu);
             core.dock_enabled
                 .store(next.dialog_dock_enabled, Ordering::Relaxed);
+            core.quick_switch_auto_follow
+                .store(next.quick_switch_auto_follow, Ordering::Relaxed);
             core.terminal_ctrl_g
                 .store(next.terminal_ctrl_g, Ordering::Relaxed);
             *core.config.write() = next.clone();
