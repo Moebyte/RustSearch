@@ -413,21 +413,33 @@ fn open_external_url(url: String) -> Result<(), String> {
 
 #[tauri::command]
 async fn download_and_install_update(
-    asset_url: String,
-    asset_name: String,
-    checksums_url: Option<String>,
-    is_portable: bool,
-) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        crate::actions::download_and_verify_update(
-            &asset_url,
-            &asset_name,
-            checksums_url.as_deref(),
-            is_portable,
-        )
+    app: tauri::AppHandle,
+    state: tauri::State<'_, UiState>,
+    request: crate::actions::AppUpdateInstallRequest,
+) -> Result<serde_json::Value, String> {
+    let maybe_ipc = state.ipc.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        if let Some(ipc) = maybe_ipc {
+            ipc.call_with_timeout(
+                IpcCommand::InstallAppUpdate(request),
+                Duration::from_secs(180),
+            )
+        } else {
+            let r = crate::actions::download_verify_and_stage_update(&request)?;
+            serde_json::to_value(r).map_err(|e| e.to_string())
+        }
     })
     .await
-    .map_err(|e| format!("Update task failed: {e}"))?
+    .map_err(|e| format!("更新任务异常中止: {e}"))??;
+
+    // 主动优雅退出设置 UI 进程，释放 rustsearch.exe 句柄，配合守护进程完成无缝替换
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        handle.exit(0);
+    });
+
+    Ok(res)
 }
 
 #[tauri::command]

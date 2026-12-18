@@ -67,16 +67,22 @@ export const AboutPage: React.FC<Props> = ({
   const [repoDraft, setRepoDraft] = useState(
     config.updateRepo || "Moebyte/RustSearch",
   );
+  const [mirrorDraft, setMirrorDraft] = useState(config.updateMirror || "");
   const [updateState, setUpdateState] = useState<UpdateResult>({
     status: "idle",
   });
   const [installing, setInstalling] = useState(false);
   const [installMsg, setInstallMsg] = useState<string | null>(null);
+  const [installError, setInstallError] = useState(false);
   const autoCheckedRef = React.useRef(false);
 
   useEffect(() => {
     setRepoDraft(config.updateRepo || "Moebyte/RustSearch");
   }, [config.updateRepo]);
+
+  useEffect(() => {
+    setMirrorDraft(config.updateMirror || "");
+  }, [config.updateMirror]);
 
   useEffect(() => {
     if (autoCheckOnMount && !autoCheckedRef.current) {
@@ -85,7 +91,7 @@ export const AboutPage: React.FC<Props> = ({
     }
   }, [autoCheckOnMount]);
 
-  const currentVersion = runtime?.version || "0.2.0";
+  const currentVersion = runtime?.version || "0.2.1";
   const repoSlug = (config.updateRepo || "Moebyte/RustSearch").trim();
 
   const openUrl = (url: string) => {
@@ -97,7 +103,10 @@ export const AboutPage: React.FC<Props> = ({
       .trim()
       .replace(/^https?:\/\/github\.com\//i, "")
       .replace(/\/+$/, "");
-    void onUpdate({ updateRepo: cleaned || "Moebyte/RustSearch" });
+    void onUpdate({
+      updateRepo: cleaned || "Moebyte/RustSearch",
+      updateMirror: mirrorDraft.trim(),
+    });
   };
 
   const handleCheckUpdate = async () => {
@@ -191,19 +200,29 @@ export const AboutPage: React.FC<Props> = ({
 
   const handleOneClickUpdate = async () => {
     if (!updateState.assetUrl || !updateState.assetName) return;
+    if (!updateState.checksumsUrl) {
+      setInstallError(true);
+      setInstallMsg(t.about.missingSums);
+      return;
+    }
     setInstalling(true);
-    setInstallMsg(null);
+    setInstallError(false);
+    setInstallMsg(t.about.downloading);
     try {
-      const msg = await invoke<string>("download_and_install_update", {
-        assetUrl: updateState.assetUrl,
-        assetName: updateState.assetName,
-        checksumsUrl: updateState.checksumsUrl || null,
-        isPortable: Boolean(runtime?.isPortable),
+      await invoke("download_and_install_update", {
+        request: {
+          assetName: updateState.assetName,
+          assetUrl: updateState.assetUrl,
+          checksumsUrl: updateState.checksumsUrl,
+          mirrorPrefix: mirrorDraft.trim(),
+          isPortable: Boolean(runtime?.isPortable),
+        },
       });
-      setInstallMsg(msg);
+      setInstallError(false);
+      setInstallMsg(t.about.applying);
     } catch (e) {
-      setInstallMsg(`更新失败: ${String(e)}`);
-    } finally {
+      setInstallError(true);
+      setInstallMsg(`${String(e)}`);
       setInstalling(false);
     }
   };
@@ -353,7 +372,13 @@ export const AboutPage: React.FC<Props> = ({
               </div>
             </div>
             {installMsg && (
-              <div className="rounded-lg bg-black/10 px-2.5 py-1.5 text-[11px] font-medium">
+              <div
+                className={`rounded-lg px-2.5 py-1.5 text-[11px] font-medium ${
+                  installError
+                    ? "bg-rose-500/15 text-rose-600 dark:text-rose-300"
+                    : "bg-black/10 text-[#2563EB] dark:text-blue-200"
+                }`}
+              >
                 {installMsg}
               </div>
             )}
@@ -388,6 +413,17 @@ export const AboutPage: React.FC<Props> = ({
             value={repoDraft}
             onChange={(e) => setRepoDraft(e.target.value)}
             placeholder="Moebyte/RustSearch"
+            className={`w-48 rounded-lg border px-2.5 py-1.5 font-mono text-xs outline-none focus:border-[#2563EB] ${
+              dark
+                ? "border-white/10 bg-black/25 text-zinc-200"
+                : "border-zinc-200 bg-zinc-50 text-zinc-800"
+            }`}
+          />
+          <input
+            type="text"
+            value={mirrorDraft}
+            onChange={(e) => setMirrorDraft(e.target.value)}
+            placeholder={t.about.mirrorPlaceholder}
             className={`min-w-[200px] flex-1 rounded-lg border px-2.5 py-1.5 font-mono text-xs outline-none focus:border-[#2563EB] ${
               dark
                 ? "border-white/10 bg-black/25 text-zinc-200"

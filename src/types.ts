@@ -41,6 +41,7 @@ export interface AppConfig {
   customCommands: CustomCommand[];
   favorites: FavoriteItem[];
   updateRepo: string;
+  updateMirror: string;
 }
 
 export interface RuntimeInfo {

@@ -48,6 +48,7 @@ pub struct AppConfig {
     pub custom_commands: Vec<CustomCommand>,
     pub favorites: Vec<FavoriteItem>,
     pub update_repo: String,
+    pub update_mirror: String,
 }
 
 pub fn default_web_searches() -> Vec<WebSearchRule> {
@@ -114,6 +115,7 @@ impl Default for AppConfig {
             custom_commands: Vec::new(),
             favorites: Vec::new(),
             update_repo: "Moebyte/RustSearch".to_string(),
+            update_mirror: String::new(),
         }
     }
 }
@@ -163,6 +165,7 @@ impl AppConfig {
         if self.update_repo.trim().is_empty() {
             self.update_repo = "Moebyte/RustSearch".to_string();
         }
+        self.update_mirror = self.update_mirror.trim().to_string();
     }
 
     pub fn is_favorite(&self, path: &str) -> bool {

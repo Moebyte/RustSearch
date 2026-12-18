@@ -5,6 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::actions::AppUpdateInstallRequest;
 use crate::apps::SearchResultItem;
 use crate::config::AppConfig;
 use crate::service_ctrl::ServiceOverview;
@@ -60,6 +61,7 @@ pub enum IpcCommand {
         is_dir: bool,
     },
     OpenSettings,
+    InstallAppUpdate(AppUpdateInstallRequest),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -169,10 +171,18 @@ impl IpcClient {
     }
 
     pub fn call(&self, command: IpcCommand) -> Result<serde_json::Value, String> {
+        self.call_with_timeout(command, Duration::from_secs(5))
+    }
+
+    pub fn call_with_timeout(
+        &self,
+        command: IpcCommand,
+        read_timeout: Duration,
+    ) -> Result<serde_json::Value, String> {
         let mut stream = TcpStream::connect(("127.0.0.1", self.port))
             .map_err(|e| format!("IPC connect failed: {e}"))?;
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_read_timeout(Some(read_timeout));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
         let req = IpcRequest {
             token: self.token.clone(),

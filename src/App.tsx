@@ -23,6 +23,7 @@ const DEFAULT_CONFIG: AppConfig = {
   customCommands: [],
   favorites: [],
   updateRepo: "Moebyte/RustSearch",
+  updateMirror: "",
 };
 
 export const App: React.FC = () => {

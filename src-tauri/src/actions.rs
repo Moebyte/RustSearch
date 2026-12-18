@@ -649,53 +649,196 @@ pub fn get_file_preview(path: &str) -> FilePreview {
     }
 }
 
-/// 应用内一键下载更新 + SHA256SUMS.txt 哈希校验 + 拉起安装程序（自动沿用 Windows 系统代理）。
-pub fn download_and_verify_update(
-    asset_url: &str,
-    asset_name: &str,
-    checksums_url: Option<&str>,
-    is_portable: bool,
-) -> Result<String, String> {
-    if !(asset_url.starts_with("https://github.com/")
-        || asset_url.starts_with("https://objects.githubusercontent.com/"))
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppUpdateInstallRequest {
+    pub asset_name: String,
+    pub asset_url: String,
+    pub checksums_url: String,
+    #[serde(default)]
+    pub mirror_prefix: String,
+    pub is_portable: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppUpdateInstallResult {
+    pub verified_sha256: String,
+    pub mode: String, // "nsis" | "portable"
+}
+
+pub fn apply_mirror_url(raw_url: &str, mirror_prefix: &str) -> Result<String, String> {
+    let url = raw_url.trim();
+    if !(url.starts_with("https://github.com/")
+        || url.starts_with("https://objects.githubusercontent.com/"))
     {
         return Err("仅允许从 GitHub 官方地址下载更新包".into());
     }
-    let safe_name: String = asset_name
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-        .collect();
-    if safe_name.is_empty() {
+    let mirror = mirror_prefix.trim();
+    if mirror.is_empty() {
+        return Ok(url.to_string());
+    }
+    if !mirror.starts_with("https://") {
+        return Err("下载镜像前缀必须以 https:// 开头".into());
+    }
+    let prefix = if mirror.ends_with('/') {
+        mirror.to_string()
+    } else {
+        format!("{mirror}/")
+    };
+    Ok(format!("{prefix}{url}"))
+}
+
+pub fn parse_sha256sums(content: &str) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(hash) = parts.next() else {
+            continue;
+        };
+        let Some(name) = parts.next() else {
+            continue;
+        };
+        if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let clean_name = name.trim_start_matches('*').to_string();
+            map.insert(clean_name, hash.to_ascii_lowercase());
+        }
+    }
+    map
+}
+
+fn ps_escape(s: &str) -> String {
+    s.replace('\'', "''")
+}
+
+pub fn build_portable_swap_script(
+    asset_path: &Path,
+    extract_dir: &Path,
+    install_dir: &Path,
+    target_exe: &Path,
+    stage_dir: &Path,
+) -> String {
+    format!(
+        "\u{FEFF}$ErrorActionPreference = 'Stop'\n\
+         $ProgressPreference = 'SilentlyContinue'\n\
+         $zip = '{zip}'\n\
+         $ext = '{ext}'\n\
+         $dst = '{dst}'\n\
+         $exe = [System.IO.Path]::GetFullPath('{exe}')\n\
+         $exeName = [System.IO.Path]::GetFileName($exe).Replace(\"'\", \"''\")\n\
+         $stage = '{stage}'\n\
+         $logPath = Join-Path $stage 'update_error.log'\n\
+         function Get-MatchingProcs {{\n\
+           try {{\n\
+             return @(Get-CimInstance Win32_Process -Filter \"Name='$exeName'\" -ErrorAction SilentlyContinue | Where-Object {{ $_.ExecutablePath -and ([System.IO.Path]::GetFullPath($_.ExecutablePath).Equals($exe, [System.StringComparison]::OrdinalIgnoreCase)) }})\n\
+           }} catch {{\n\
+             return @()\n\
+           }}\n\
+         }}\n\
+         try {{\n\
+           Expand-Archive -LiteralPath $zip -DestinationPath $ext -Force\n\
+           $newExe = Join-Path $ext 'rustsearch.exe'\n\
+           if (-not (Test-Path -LiteralPath $newExe)) {{ throw '更新包中未找到 rustsearch.exe' }}\n\
+           for ($w = 0; $w -lt 20; $w++) {{\n\
+             if ((Get-MatchingProcs).Count -eq 0) {{ break }}\n\
+             Start-Sleep -Milliseconds 300\n\
+           }}\n\
+           $stuck = Get-MatchingProcs\n\
+           if ($stuck.Count -gt 0) {{\n\
+             foreach ($p in $stuck) {{\n\
+               Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue\n\
+             }}\n\
+             for ($w = 0; $w -lt 15; $w++) {{\n\
+               if ((Get-MatchingProcs).Count -eq 0) {{ break }}\n\
+               Start-Sleep -Milliseconds 250\n\
+             }}\n\
+           }}\n\
+           $copied = $false\n\
+           $lastErr = ''\n\
+           for ($i = 0; $i -lt 40; $i++) {{\n\
+             try {{\n\
+               Copy-Item -LiteralPath $newExe -Destination $exe -Force\n\
+               if ((Get-Item -LiteralPath $exe).Length -eq (Get-Item -LiteralPath $newExe).Length) {{\n\
+                 $copied = $true\n\
+                 break\n\
+               }}\n\
+             }} catch {{\n\
+               $lastErr = $_.Exception.Message\n\
+               Start-Sleep -Milliseconds 300\n\
+             }}\n\
+           }}\n\
+           if (-not $copied) {{ throw \"无法替换 rustsearch.exe（可能仍被占用）: $lastErr\" }}\n\
+           foreach ($f in @('install-service.ps1', 'uninstall-service.ps1', 'uninstall-all.ps1', 'README.md', 'LICENSE')) {{\n\
+             $srcF = Join-Path $ext $f\n\
+             if (Test-Path -LiteralPath $srcF) {{ Copy-Item -LiteralPath $srcF -Destination (Join-Path $dst $f) -Force -ErrorAction SilentlyContinue }}\n\
+           }}\n\
+           $newSvc = Join-Path $ext 'rustsearch-service.exe'\n\
+           if (Test-Path -LiteralPath $newSvc) {{\n\
+             try {{ Copy-Item -LiteralPath $newSvc -Destination (Join-Path $dst 'rustsearch-service.exe') -Force -ErrorAction Stop }} catch {{}}\n\
+           }}\n\
+           Start-Process -FilePath $exe -WorkingDirectory $dst\n\
+           Start-Sleep -Seconds 2\n\
+           Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue\n\
+         }} catch {{\n\
+           $msg = \"RustSearch 自动更新失败: $($_.Exception.Message)\"\n\
+           try {{ Set-Content -LiteralPath $logPath -Value $msg -Encoding UTF8 }} catch {{}}\n\
+           try {{\n\
+             Add-Type -AssemblyName PresentationFramework -ErrorAction SilentlyContinue\n\
+             [System.Windows.MessageBox]::Show(\"$msg`n`n更新包已保留在: $stage\", 'RustSearch 更新失败', 'OK', 'Warning') | Out-Null\n\
+           }} catch {{}}\n\
+           exit 1\n\
+         }}\n",
+        zip = ps_escape(&asset_path.display().to_string()),
+        ext = ps_escape(&extract_dir.display().to_string()),
+        dst = ps_escape(&install_dir.display().to_string()),
+        exe = ps_escape(&target_exe.display().to_string()),
+        stage = ps_escape(&stage_dir.display().to_string()),
+    )
+}
+
+/// 应用内一键下载更新 + 严格 SHA256SUMS.txt 哈希校验 + 无缝启动 NSIS 安装程序或便携版自动替换脚本（沿用 Windows 系统代理与可选镜像）。
+pub fn download_verify_and_stage_update(
+    req: &AppUpdateInstallRequest,
+) -> Result<AppUpdateInstallResult, String> {
+    let asset_name = req.asset_name.trim();
+    if asset_name.is_empty()
+        || asset_name.contains('/')
+        || asset_name.contains('\\')
+        || asset_name.contains("..")
+        || !asset_name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
         return Err("无效的更新文件名".into());
     }
 
-    let tmp_dir = std::env::temp_dir().join("RustSearchUpdate");
-    let _ = std::fs::create_dir_all(&tmp_dir);
-    let dest = tmp_dir.join(&safe_name);
-    let sums_dest = tmp_dir.join("SHA256SUMS.txt");
+    let sums_url = apply_mirror_url(&req.checksums_url, &req.mirror_prefix)?;
+    let asset_url = apply_mirror_url(&req.asset_url, &req.mirror_prefix)?;
 
-    let dest_str = dest.to_string_lossy().replace('\'', "''");
-    let sums_str = sums_dest.to_string_lossy().replace('\'', "''");
-    let url_esc = asset_url.replace('\'', "''");
+    let stage_dir = std::env::temp_dir().join("RustSearch-Update");
+    let _ = std::fs::remove_dir_all(&stage_dir);
+    std::fs::create_dir_all(&stage_dir).map_err(|e| format!("创建临时更新目录失败: {e}"))?;
+    let asset_path = stage_dir.join(asset_name);
+    let sums_path = stage_dir.join("SHA256SUMS.txt");
 
-    let ps_script = if let Some(cs_url) = checksums_url {
-        let cs_esc = cs_url.replace('\'', "''");
-        format!(
-            "$ErrorActionPreference='Stop'; \
-            Invoke-WebRequest -UseBasicParsing -Uri '{url_esc}' -OutFile '{dest_str}'; \
-            Invoke-WebRequest -UseBasicParsing -Uri '{cs_esc}' -OutFile '{sums_str}'; \
-            $actual = (Get-FileHash '{dest_str}' -Algorithm SHA256).Hash.ToLower(); \
-            $line = Get-Content '{sums_str}' | Where-Object {{ $_ -match '{safe_name}$' }} | Select-Object -First 1; \
-            if ($line) {{ $expected = ($line -split '\\s+')[0].ToLower(); if ($actual -ne $expected) {{ Remove-Item '{dest_str}' -Force; throw \"SHA256 mismatch: $actual != $expected\" }} }}; \
-            Write-Output $actual"
-        )
-    } else {
-        format!(
-            "$ErrorActionPreference='Stop'; \
-            Invoke-WebRequest -UseBasicParsing -Uri '{url_esc}' -OutFile '{dest_str}'; \
-            (Get-FileHash '{dest_str}' -Algorithm SHA256).Hash.ToLower()"
-        )
-    };
+    let ps_script = format!(
+        "$ErrorActionPreference = 'Stop'; \
+         $ProgressPreference = 'SilentlyContinue'; \
+         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor 3072; \
+         $headers = @{{ 'User-Agent' = 'RustSearch-Updater/{ver}' }}; \
+         Invoke-WebRequest -UseBasicParsing -Headers $headers -Uri '{sums_url}' -OutFile '{sums_dst}'; \
+         Invoke-WebRequest -UseBasicParsing -Headers $headers -Uri '{asset_url}' -OutFile '{asset_dst}'; \
+         (Get-FileHash -LiteralPath '{asset_dst}' -Algorithm SHA256).Hash.ToLower()",
+        ver = env!("CARGO_PKG_VERSION"),
+        sums_url = ps_escape(&sums_url),
+        sums_dst = ps_escape(&sums_path.display().to_string()),
+        asset_url = ps_escape(&asset_url),
+        asset_dst = ps_escape(&asset_path.display().to_string()),
+    );
 
     let output = Command::new("powershell.exe")
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps_script])
@@ -704,28 +847,94 @@ pub fn download_and_verify_update(
         .map_err(|e| format!("拉起下载器失败: {e}"))?;
 
     if !output.status.success() {
+        let _ = std::fs::remove_file(&asset_path);
         let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(if err.is_empty() {
-            "下载或 SHA256 校验失败".into()
+            "下载更新包失败，请检查网络或加速镜像配置".into()
         } else {
-            err
+            format!("下载更新包失败: {err}")
         });
     }
 
-    let hash = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let dest_display = dest.to_string_lossy().into_owned();
+    let actual_hash = String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .to_ascii_lowercase();
+    if actual_hash.len() != 64 || !actual_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let _ = std::fs::remove_file(&asset_path);
+        return Err("计算安装包 SHA-256 哈希失败，已中止更新".into());
+    }
 
-    if !is_portable && safe_name.ends_with(".exe") {
-        shell_open(&dest_display, "open")?;
-        Ok(format!("SHA256 校验通过 ({})，已拉起新版安装程序！", &hash[..hash.len().min(12)]))
+    let sums_text = std::fs::read_to_string(&sums_path)
+        .map_err(|e| format!("读取 SHA256SUMS.txt 失败: {e}"))?;
+    let sums = parse_sha256sums(&sums_text);
+    let Some(expected_hash) = sums.get(asset_name) else {
+        let _ = std::fs::remove_file(&asset_path);
+        return Err(format!(
+            "SHA256SUMS.txt 中未找到 {asset_name} 的校验值，已拒绝执行"
+        ));
+    };
+
+    if actual_hash != *expected_hash {
+        let _ = std::fs::remove_file(&asset_path);
+        return Err(format!(
+            "安装包 SHA-256 校验失败（期望 {}…，实际 {}…），已拒绝执行",
+            &expected_hash[..12],
+            &actual_hash[..12]
+        ));
+    }
+
+    if !req.is_portable {
+        if !asset_name.to_ascii_lowercase().ends_with(".exe") {
+            return Err("安装模式更新包必须为 .exe 安装程序".into());
+        }
+        Command::new(&asset_path)
+            .arg("/UPDATE")
+            .spawn()
+            .map_err(|e| format!("启动安装程序失败: {e}"))?;
+        Ok(AppUpdateInstallResult {
+            verified_sha256: actual_hash,
+            mode: "nsis".to_string(),
+        })
     } else {
-        let _ = Command::new("explorer.exe")
-            .arg(format!("/select,\"{dest_display}\""))
-            .spawn();
-        Ok(format!(
-            "SHA256 校验通过 ({})，已下载并定位便携更新包：{dest_display}",
-            &hash[..hash.len().min(12)]
-        ))
+        if !asset_name.to_ascii_lowercase().ends_with(".zip") {
+            return Err("便携模式更新包必须为 .zip 压缩包".into());
+        }
+        let current_exe =
+            std::env::current_exe().map_err(|e| format!("获取当前程序路径失败: {e}"))?;
+        let install_dir = current_exe
+            .parent()
+            .ok_or_else(|| "无法定位便携版目录".to_string())?;
+        let extract_dir = stage_dir.join("extract");
+        let script_path = stage_dir.join("apply_portable_update.ps1");
+
+        let swap_script = build_portable_swap_script(
+            &asset_path,
+            &extract_dir,
+            install_dir,
+            &current_exe,
+            &stage_dir,
+        );
+        std::fs::write(&script_path, swap_script)
+            .map_err(|e| format!("写入便携版替换脚本失败: {e}"))?;
+
+        Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-WindowStyle",
+                "Hidden",
+                "-File",
+            ])
+            .arg(&script_path)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("启动便携版更新脚本失败: {e}"))?;
+
+        Ok(AppUpdateInstallResult {
+            verified_sha256: actual_hash,
+            mode: "portable".to_string(),
+        })
     }
 }
 
@@ -993,4 +1202,49 @@ fn url_encode(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_sha256sums_and_mirror() {
+        let txt = "a04d69c9557c111589afb5bd7d68d775068e9efbbc60a0a2d6bd2d88c93a97b1  RustSearch_0.2.1_x64-setup.exe\n\
+                   ee1f22bac03c835dddec2726e20a1c2ee43e4df1c96f6258e89e44aee543f6aa *RustSearch_0.2.1_x64_portable.zip\n";
+        let m = parse_sha256sums(txt);
+        assert_eq!(
+            m.get("RustSearch_0.2.1_x64_portable.zip").map(String::as_str),
+            Some("ee1f22bac03c835dddec2726e20a1c2ee43e4df1c96f6258e89e44aee543f6aa")
+        );
+        assert_eq!(
+            apply_mirror_url(
+                "https://github.com/Moebyte/RustSearch/releases/download/v0.2.1/a.zip",
+                "https://gh-proxy.com"
+            )
+            .unwrap(),
+            "https://gh-proxy.com/https://github.com/Moebyte/RustSearch/releases/download/v0.2.1/a.zip"
+        );
+        assert!(apply_mirror_url("https://evil.example/a.zip", "").is_err());
+        assert!(apply_mirror_url(
+            "https://github.com/Moebyte/RustSearch/releases/download/v0.2.1/a.zip",
+            "http://insecure"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn test_portable_swap_script_generation() {
+        let script = build_portable_swap_script(
+            Path::new("D:\\Temp\\pkg.zip"),
+            Path::new("D:\\Temp\\extract"),
+            Path::new("D:\\App's\\RustSearch"),
+            Path::new("D:\\App's\\RustSearch\\rustsearch.exe"),
+            Path::new("D:\\Temp"),
+        );
+        assert!(script.contains("D:\\App''s\\RustSearch"));
+        assert!(script.contains("Stop-Process -Id $p.ProcessId -Force"));
+        assert!(script.contains("if (-not $copied)"));
+        assert!(script.contains("rustsearch.exe"));
+    }
 }

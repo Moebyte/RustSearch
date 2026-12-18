@@ -34,13 +34,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyMenu, DispatchMessageW, FindWindowW, GetCursorPos, GetForegroundWindow, GetMessageW,
     GetWindowLongPtrW, IsWindow, IsWindowVisible, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TrackPopupMenuEx,
-    TranslateMessage, ASFW_ANY, EVENT_OBJECT_DESTROY, EVENT_OBJECT_LOCATIONCHANGE,
-    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZESTART, GWLP_USERDATA, MF_DISABLED, MF_GRAYED,
-    MF_SEPARATOR, MF_STRING, MSG, OBJID_WINDOW, SW_RESTORE, TPM_LEFTALIGN, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, TPM_TOPALIGN, WINDOW_EX_STYLE, WINDOW_STYLE, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_APP, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
-    WM_SETTINGCHANGE, WNDCLASSW,
+    RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW, ShowWindowAsync,
+    TrackPopupMenuEx, TranslateMessage, ASFW_ANY, EVENT_OBJECT_DESTROY,
+    EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZESTART,
+    GWLP_USERDATA, MF_DISABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, OBJID_WINDOW,
+    SW_RESTORE, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_LBUTTONDBLCLK,
+    WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_SETTINGCHANGE, WNDCLASSW,
 };
 
 use crate::actions;
@@ -67,6 +67,7 @@ const WM_OPEN_SETTINGS_MSG: u32 = WM_APP + 23;
 const WM_TERMINAL_QUICK_CD: u32 = WM_APP + 24;
 const WM_DIALOG_QUICK_MENU: u32 = WM_APP + 25;
 const WM_AUTO_FOLLOW_SWITCH: u32 = WM_APP + 26;
+const WM_GRACEFUL_QUIT_MSG: u32 = WM_APP + 27;
 
 #[derive(Default)]
 struct AutoFollowState {
@@ -104,6 +105,7 @@ struct SharedCore {
     catalog: LocalCatalog,
     icons: IconCache,
     daemon_hwnd: AtomicU64,
+    shutting_down: AtomicBool,
     search_child: Mutex<Option<Child>>,
     search_wake_port: AtomicU16,
     settings_child: Mutex<Option<Child>>,
@@ -180,14 +182,16 @@ impl SharedCore {
         if let Some(ref mut child) = *guard {
             if let Ok(None) = child.try_wait() {
                 if initial_tab.is_none() && !auto_check_update {
-                    unsafe {
+                    // 在后台线程异步置顶设置窗，绝不在守护进程主消息线程同步调用 ShowWindow，
+                    // 避免跨进程 SendMessage 与 WebView2/UI 线程互锁导致消息循环假死。
+                    thread::spawn(|| unsafe {
                         if let Ok(hwnd) = FindWindowW(None, w!("RustSearch 设置")) {
                             if !hwnd.is_invalid() {
-                                let _ = ShowWindow(hwnd, SW_RESTORE);
+                                let _ = ShowWindowAsync(hwnd, SW_RESTORE);
                                 let _ = SetForegroundWindow(hwnd);
                             }
                         }
-                    }
+                    });
                     return;
                 }
                 let _ = child.kill();
@@ -217,6 +221,58 @@ impl SharedCore {
                 *guard = Some(child);
             }
         }
+    }
+
+    fn perform_graceful_shutdown(&self) {
+        if self.shutting_down.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if let Some(mut c) = self.search_child.lock().take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        if let Some(mut c) = self.settings_child.lock().take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+
+    fn schedule_graceful_exit(self: &Arc<Self>, delay_ms: u64) {
+        let core = Arc::clone(self);
+        let _ = thread::Builder::new()
+            .name("rustsearch-shutdown".to_string())
+            .spawn(move || {
+                thread::sleep(Duration::from_millis(delay_ms));
+                let hwnd_raw = core.daemon_hwnd.load(Ordering::Acquire);
+                if hwnd_raw != 0 {
+                    unsafe {
+                        let _ = PostMessageW(
+                            HWND(hwnd_raw as *mut _),
+                            WM_GRACEFUL_QUIT_MSG,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+
+                // 等待主消息循环进入正常停机；若主线程被托盘菜单等阻塞，1.5 秒后直接接管并退出
+                let deadline = Instant::now() + Duration::from_millis(1500);
+                while Instant::now() < deadline {
+                    if core.shutting_down.load(Ordering::Acquire) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+
+                if !core.shutting_down.load(Ordering::Acquire) {
+                    core.perform_graceful_shutdown();
+                    std::process::exit(0);
+                } else {
+                    // 兜底：若清理卡住超过 8 秒，强制结束确保不锁住更新包替换
+                    thread::sleep(Duration::from_secs(8));
+                    std::process::exit(0);
+                }
+            });
     }
 }
 
@@ -268,6 +324,7 @@ pub fn run_daemon() {
         catalog: LocalCatalog::new(),
         icons: IconCache::new(),
         daemon_hwnd: AtomicU64::new(0),
+        shutting_down: AtomicBool::new(false),
         search_child: Mutex::new(None),
         search_wake_port: AtomicU16::new(0),
         settings_child: Mutex::new(None),
@@ -358,12 +415,7 @@ pub fn run_daemon() {
                 let _ = UnhookWinEvent(h);
             }
         }
-        if let Some(mut c) = core.search_child.lock().take() {
-            let _ = c.kill();
-        }
-        if let Some(mut c) = core.settings_child.lock().take() {
-            let _ = c.kill();
-        }
+        core.perform_graceful_shutdown();
         SetWindowLongPtrW(daemon_hwnd, GWLP_USERDATA, 0);
         CoUninitialize();
     }
@@ -614,6 +666,11 @@ unsafe extern "system" fn daemon_wnd_proc(
         }
         WM_OPEN_SETTINGS_MSG => {
             data.core.open_settings_ui(None, false);
+            LRESULT(0)
+        }
+        WM_GRACEFUL_QUIT_MSG => {
+            data.tray.remove();
+            PostQuitMessage(0);
             LRESULT(0)
         }
         WM_TRAY_CALLBACK => {
@@ -997,6 +1054,11 @@ fn handle_ipc_command(
         IpcCommand::OpenSettings => {
             post_open_settings(core);
             Ok(serde_json::Value::Null)
+        }
+        IpcCommand::InstallAppUpdate(req) => {
+            let res = actions::download_verify_and_stage_update(&req)?;
+            core.schedule_graceful_exit(350);
+            serde_json::to_value(res).map_err(|e| e.to_string())
         }
     }
 }
