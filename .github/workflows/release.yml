@@ -50,6 +50,7 @@ jobs:
           Copy-Item "src-tauri/target/release/rustsearch-service.exe" "$stage/rustsearch-service.exe"
           Copy-Item "scripts/install-service.ps1" "$stage/install-service.ps1"
           Copy-Item "scripts/uninstall-service.ps1" "$stage/uninstall-service.ps1"
+          Copy-Item "scripts/uninstall-all.ps1" "$stage/uninstall-all.ps1"
           Copy-Item "README.md" "$stage/README.md"
           Copy-Item "LICENSE" "$stage/LICENSE"
           "Delete this file to store config in %APPDATA%\RustSearch instead of this folder." | Out-File -Encoding utf8 "$stage/portable.txt"
