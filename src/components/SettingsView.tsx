@@ -389,6 +389,20 @@ export const SettingsView: React.FC<Props> = ({
 
                 <div className="flex items-center justify-between gap-4">
                   <div>
+                    <div className="text-sm font-medium">剪贴板路径自动跳转</div>
+                    <div className={`text-xs mt-0.5 ${dark ? "text-zinc-400" : "text-zinc-500"}`}>
+                      剪贴板里正好复制了有效本地路径时，打开保存/打开对话框自动跳转到该目录，并置顶显示在浮窗与中键菜单
+                    </div>
+                  </div>
+                  <FluentToggle
+                    checked={config.clipboardAutoJump}
+                    onChange={(v) => updateConfig({ clipboardAutoJump: v })}
+                    accentColor={accentColor}
+                  />
+                </div>
+
+                <div className="flex items-center justify-between gap-4">
+                  <div>
                     <div className="text-sm font-medium">文件对话框内鼠标中键弹出快捷菜单</div>
                     <div className={`text-xs mt-0.5 ${dark ? "text-zinc-400" : "text-zinc-500"}`}>
                       在打开/保存对话框任意位置按鼠标中键，弹出当前文件夹、收藏夹与最近目录菜单一键跳转

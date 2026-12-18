@@ -22,6 +22,7 @@ export interface AppConfig {
   doubleCtrlMs: number;
   dialogDockEnabled: boolean;
   quickSwitchAutoFollow: boolean;
+  clipboardAutoJump: boolean;
   dialogMiddleClickMenu: boolean;
   terminalCtrlG: boolean;
   maxResults: number;

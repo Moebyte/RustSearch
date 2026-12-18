@@ -72,6 +72,7 @@ struct AutoFollowState {
     last_auto_switch: Option<(Instant, HWND)>,
     browsing_explorer: Option<(HWND, HWND, HWND)>, // (dialog, edit, explorer)
     pending_switch: Option<(HWND, HWND, HWND)>,    // (dialog, edit, explorer)
+    last_clipboard_jump: Option<(HWND, String)>,   // 避免同一对话框重复抢跳同一剪贴板路径
 }
 
 unsafe impl Send for AutoFollowState {}
@@ -107,6 +108,7 @@ struct SharedCore {
     ipc_token: String,
     dock_enabled: AtomicBool,
     quick_switch_auto_follow: AtomicBool,
+    clipboard_auto_jump: AtomicBool,
     terminal_ctrl_g: AtomicBool,
     auto_follow: Mutex<AutoFollowState>,
 }
@@ -245,6 +247,7 @@ pub fn run_daemon() {
     let core = Arc::new(SharedCore {
         dock_enabled: AtomicBool::new(initial_config.dialog_dock_enabled),
         quick_switch_auto_follow: AtomicBool::new(initial_config.quick_switch_auto_follow),
+        clipboard_auto_jump: AtomicBool::new(initial_config.clipboard_auto_jump),
         terminal_ctrl_g: AtomicBool::new(initial_config.terminal_ctrl_g),
         auto_follow: Mutex::new(AutoFollowState::default()),
         config: RwLock::new(initial_config),
@@ -413,7 +416,9 @@ fn sync_foreground_state(fg: HWND) {
         keyboard::set_terminal_active(false);
         keyboard::set_dialog_active(true, fg);
 
-        // 若用户刚从该对话框切去资源管理器浏览了子目录，切回对话框时自动跳到最新浏览的目录
+        let clip_path = actions::get_clipboard_valid_path();
+
+        // 1. 若用户刚从该对话框切去资源管理器浏览了子目录，切回对话框时自动跳到最新浏览的目录
         let return_exp = {
             let mut af = core.auto_follow.lock();
             af.active_dialog = Some((fg, edit_hwnd));
@@ -428,12 +433,48 @@ fn sync_foreground_state(fg: HWND) {
                     let _ = switch_file_dialog_dir(fg, edit_hwnd, &path);
                 }
             }
+        } else if core.clipboard_auto_jump.load(Ordering::Relaxed) {
+            // 2. 若剪贴板里正好是一个有效的本地路径，打开文件框时自动跳转到该目录（同一对话框+同一路径只跳一次，绝不干扰手动浏览）
+            if let Some((ref cp, is_dir)) = clip_path {
+                let target_dir = if is_dir {
+                    Some(cp.clone())
+                } else {
+                    cp.parent().map(|p| p.to_path_buf())
+                };
+                if let Some(dir) = target_dir {
+                    let key = dir.to_string_lossy().to_lowercase();
+                    let should_jump = {
+                        let mut af = core.auto_follow.lock();
+                        let already = af
+                            .last_clipboard_jump
+                            .as_ref()
+                            .map(|(d, k)| *d == fg && *k == key)
+                            .unwrap_or(false);
+                        if already {
+                            false
+                        } else {
+                            af.last_clipboard_jump = Some((fg, key));
+                            true
+                        }
+                    };
+                    if should_jump {
+                        let _ = switch_file_dialog_dir(fg, edit_hwnd, &dir);
+                    }
+                }
+            }
         }
 
         if core.dock_enabled.load(Ordering::Relaxed) {
             let cfg = core.config.read().clone();
             let recent_dirs = core.catalog.recent_dirs(6);
-            dock_bar::attach_to_dialog(fg, edit_hwnd, &cfg.theme, cfg.favorites, recent_dirs);
+            dock_bar::attach_to_dialog(
+                fg,
+                edit_hwnd,
+                &cfg.theme,
+                cfg.favorites,
+                recent_dirs,
+                clip_path,
+            );
         }
         return;
     }
@@ -631,6 +672,21 @@ unsafe fn show_dialog_quick_menu(daemon_hwnd: HWND, core: &Arc<SharedCore>) {
         let _ = AppendMenuW(menu, flags, id, PCWSTR(wide.as_ptr()));
     };
 
+    // 0. 剪贴板有效路径（最优先）
+    if let Some((cp, is_dir)) = actions::get_clipboard_valid_path() {
+        append_label(hmenu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, "📋 剪贴板路径");
+        let name = cp
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| cp.to_string_lossy().into_owned());
+        let label = format!("📋 {}   —   {}", name, cp.display());
+        append_label(hmenu, MF_STRING, next_id, &label);
+        entries.push((cp, is_dir));
+        next_id += 1;
+        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+    }
+
     // 1. 当前打开的资源管理器标签页
     let tabs = get_explorer_tabs().unwrap_or_default();
     if !tabs.is_empty() {
@@ -739,6 +795,8 @@ fn handle_ipc_command(
                 .store(next.dialog_dock_enabled, Ordering::Relaxed);
             core.quick_switch_auto_follow
                 .store(next.quick_switch_auto_follow, Ordering::Relaxed);
+            core.clipboard_auto_jump
+                .store(next.clipboard_auto_jump, Ordering::Relaxed);
             core.terminal_ctrl_g
                 .store(next.terminal_ctrl_g, Ordering::Relaxed);
             *core.config.write() = next.clone();

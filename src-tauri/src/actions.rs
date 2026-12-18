@@ -10,9 +10,10 @@ use serde::{Deserialize, Serialize};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HANDLE, HWND};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::Foundation::HGLOBAL;
 use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
@@ -500,6 +501,71 @@ pub fn copy_file_to_clipboard(path: &str) -> Result<(), String> {
 pub fn is_terminal_window(hwnd: HWND) -> bool {
     let class = get_class_name(hwnd);
     class == "CASCADIA_HOSTING_WINDOW_CLASS" || class == "ConsoleWindowClass"
+}
+
+/// 读取剪贴板中的有效本地路径（支持纯文本路径、带引号路径、file:/// 路径以及资源管理器 Ctrl+C 复制的 CF_HDROP）。
+/// 返回 `(真实目录或文件路径, is_dir)`；若剪贴板不是合法存在的本地路径则返回 `None`。
+pub fn get_clipboard_valid_path() -> Option<(std::path::PathBuf, bool)> {
+    let raw = read_clipboard_text()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 320 || trimmed.contains('\n') || trimmed.contains('\r') {
+        return None;
+    }
+
+    let mut cleaned = trimmed
+        .trim_matches('"')
+        .trim_matches('\'')
+        .trim()
+        .to_string();
+
+    if let Some(rest) = cleaned.strip_prefix("file:///") {
+        cleaned = rest.replace('/', "\\");
+    } else if cleaned.contains('/') && cleaned.as_bytes().get(1) == Some(&b':') {
+        cleaned = cleaned.replace('/', "\\");
+    }
+
+    // 必须是绝对本地路径（如 E:\...）或 UNC 路径（\\server\share）
+    let looks_like_path = (cleaned.len() >= 3
+        && cleaned.as_bytes()[0].is_ascii_alphabetic()
+        && cleaned.as_bytes()[1] == b':'
+        && cleaned.as_bytes()[2] == b'\\')
+        || cleaned.starts_with("\\\\");
+    if !looks_like_path {
+        return None;
+    }
+
+    let p = std::path::PathBuf::from(&cleaned);
+    let meta = std::fs::metadata(&p).ok()?;
+    Some((p, meta.is_dir()))
+}
+
+fn read_clipboard_text() -> Option<String> {
+    unsafe {
+        if OpenClipboard(HWND::default()).is_err() {
+            return None;
+        }
+        let result = (|| {
+            let handle = GetClipboardData(CF_UNICODETEXT).ok()?;
+            if handle.0.is_null() {
+                return None;
+            }
+            let hglobal = HGLOBAL(handle.0);
+            let ptr = GlobalLock(hglobal) as *const u16;
+            if ptr.is_null() {
+                return None;
+            }
+            let mut len = 0usize;
+            while len < 512 && *ptr.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(ptr, len);
+            let text = String::from_utf16_lossy(slice);
+            let _ = GlobalUnlock(hglobal);
+            Some(text)
+        })();
+        let _ = CloseClipboard();
+        result
+    }
 }
 
 /// Listary 经典终端 Ctrl+G：向当前 Windows Terminal / PowerShell / CMD 发送 `cd "<path>"` 并回车（不污染剪贴板）。

@@ -29,6 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOPMOST, WS_POPUP,
 };
 
+use crate::actions::get_clipboard_valid_path;
 use crate::config::FavoriteItem;
 use crate::dialog::{get_visible_window_rect, switch_file_dialog_dir, switch_file_dialog_to_file};
 use crate::explorer::{get_explorer_tabs, ExplorerTab};
@@ -70,6 +71,7 @@ struct DockState {
     wm_open_dialog_search: u32,
     tracked_dialog: Option<(HWND, HWND)>,
     mode: DockTabMode,
+    clipboard_path: Option<(PathBuf, bool)>,
     explorer_tabs: Vec<ExplorerTab>,
     favorites: Vec<FavoriteItem>,
     recent_dirs: Vec<PathBuf>,
@@ -83,35 +85,59 @@ struct DockState {
 impl DockState {
     fn active_entries(&self) -> Vec<DockEntry> {
         match self.mode {
-            DockTabMode::Explorer => self
-                .explorer_tabs
-                .iter()
-                .take(MAX_VISIBLE_ROWS)
-                .enumerate()
-                .map(|(idx, t)| DockEntry {
-                    title: if t.is_active_tab {
-                        format!("{} (Explorer)", t.folder_name())
-                    } else {
-                        format!("{} (后台标签)", t.folder_name())
-                    },
-                    subtitle: {
-                        let p = t.parent_display();
-                        if p.is_empty() {
-                            t.path.to_string_lossy().into_owned()
+            DockTabMode::Explorer => {
+                let mut list = Vec::new();
+                if let Some((ref cp, is_dir)) = self.clipboard_path {
+                    let title_name = cp
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| cp.to_string_lossy().into_owned());
+                    let sub = cp
+                        .parent()
+                        .map(|d| d.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| cp.to_string_lossy().into_owned());
+                    list.push(DockEntry {
+                        title: format!("📋 {title_name} (剪贴板)"),
+                        subtitle: sub,
+                        path: cp.clone(),
+                        is_dir,
+                        badge: "Ctrl+G".into(),
+                        accent: true,
+                    });
+                }
+                let has_clip = !list.is_empty();
+                for (idx, t) in self.explorer_tabs.iter().enumerate() {
+                    if list.len() >= MAX_VISIBLE_ROWS {
+                        break;
+                    }
+                    let is_first = !has_clip && idx == 0;
+                    list.push(DockEntry {
+                        title: if t.is_active_tab {
+                            format!("{} (Explorer)", t.folder_name())
                         } else {
-                            p
-                        }
-                    },
-                    path: t.path.clone(),
-                    is_dir: true,
-                    badge: if idx == 0 {
-                        "Ctrl+G".into()
-                    } else {
-                        format!("#{}", idx + 1)
-                    },
-                    accent: idx == 0,
-                })
-                .collect(),
+                            format!("{} (后台标签)", t.folder_name())
+                        },
+                        subtitle: {
+                            let p = t.parent_display();
+                            if p.is_empty() {
+                                t.path.to_string_lossy().into_owned()
+                            } else {
+                                p
+                            }
+                        },
+                        path: t.path.clone(),
+                        is_dir: true,
+                        badge: if is_first {
+                            "Ctrl+G".into()
+                        } else {
+                            format!("#{}", list.len() + 1)
+                        },
+                        accent: is_first,
+                    });
+                }
+                list
+            }
             DockTabMode::Favorites => self
                 .favorites
                 .iter()
@@ -229,6 +255,7 @@ pub fn attach_to_dialog(
     theme_pref: &str,
     favorites: Vec<FavoriteItem>,
     recent_dirs: Vec<PathBuf>,
+    clipboard_path: Option<(PathBuf, bool)>,
 ) {
     let tabs = get_explorer_tabs().unwrap_or_default();
     let sys = theme::get_system_theme();
@@ -237,6 +264,7 @@ pub fn attach_to_dialog(
     let bar_hwnd = STATE.with(|s| {
         let mut st = s.borrow_mut();
         st.tracked_dialog = Some((dialog_hwnd, edit_hwnd));
+        st.clipboard_path = clipboard_path;
         st.explorer_tabs = tabs;
         st.favorites = favorites;
         st.recent_dirs = recent_dirs;
@@ -347,18 +375,31 @@ pub fn trigger_quick_switch_default() {
     let Some((dlg, edit)) = tracked_dialog() else {
         return;
     };
+    let clip = get_clipboard_valid_path();
     let tabs = get_explorer_tabs().unwrap_or_default();
+
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        st.clipboard_path = clip.clone();
+        st.explorer_tabs = tabs.clone();
+    });
+    reposition();
+
+    // 优先跳转到剪贴板中的有效路径，其次跳转到最近激活的资源管理器目录
+    if let Some((cp, is_dir)) = clip {
+        if is_dir {
+            let _ = switch_file_dialog_dir(dlg, edit, &cp);
+        } else if let Some(parent) = cp.parent() {
+            let _ = switch_file_dialog_dir(dlg, edit, parent);
+        }
+        return;
+    }
+
     let target = tabs
         .iter()
         .find(|t| t.is_active_tab)
         .or_else(|| tabs.first())
         .cloned();
-
-    STATE.with(|s| {
-        s.borrow_mut().explorer_tabs = tabs;
-    });
-    reposition();
-
     if let Some(target) = target {
         let _ = switch_file_dialog_dir(dlg, edit, &target.path);
     }

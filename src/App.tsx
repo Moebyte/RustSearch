@@ -11,6 +11,7 @@ const DEFAULT_CONFIG: AppConfig = {
   doubleCtrlMs: 380,
   dialogDockEnabled: true,
   quickSwitchAutoFollow: true,
+  clipboardAutoJump: true,
   dialogMiddleClickMenu: true,
   terminalCtrlG: true,
   maxResults: 24,
