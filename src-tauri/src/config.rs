@@ -35,10 +35,12 @@ pub struct AppConfig {
     pub auto_start: bool,
     pub double_ctrl_enabled: bool,
     pub double_ctrl_ms: u32,
+    pub pause_in_fullscreen: bool,
     pub search_keep_alive_secs: u32, // 0 = 立即退出释放内存; 180 = 3分钟休眠保活(<16ms瞬开)
     pub dialog_dock_enabled: bool,
     pub quick_switch_auto_follow: bool,
     pub clipboard_auto_jump: bool,
+    pub clipboard_auto_jump_secs: u32, // 剪贴板复制后多少秒内允许自动跳转（默认 60s，0 = 不限）
     pub dialog_middle_click_menu: bool,
     pub explorer_type_to_search: bool,
     pub terminal_ctrl_g: bool,
@@ -100,10 +102,12 @@ impl Default for AppConfig {
             auto_start: false,
             double_ctrl_enabled: true,
             double_ctrl_ms: 380,
+            pause_in_fullscreen: true,
             search_keep_alive_secs: 180,
             dialog_dock_enabled: true,
             quick_switch_auto_follow: true,
             clipboard_auto_jump: true,
+            clipboard_auto_jump_secs: 60,
             dialog_middle_click_menu: true,
             explorer_type_to_search: true,
             terminal_ctrl_g: true,
@@ -160,6 +164,7 @@ impl AppConfig {
         }
         self.double_ctrl_ms = self.double_ctrl_ms.clamp(180, 700);
         self.search_keep_alive_secs = self.search_keep_alive_secs.min(1800);
+        self.clipboard_auto_jump_secs = self.clipboard_auto_jump_secs.min(3600);
         self.max_results = self.max_results.clamp(8, 60);
         if self.web_searches.is_empty() {
             self.web_searches = default_web_searches();

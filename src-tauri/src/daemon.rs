@@ -10,7 +10,7 @@ use std::io::Write;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -22,6 +22,9 @@ use windows::Win32::Foundation::{
     POINT, WPARAM,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::DataExchange::{
+    AddClipboardFormatListener, RemoveClipboardFormatListener,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcess, SetProcessWorkingSetSize,
@@ -34,12 +37,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyMenu, DispatchMessageW, FindWindowW, GetCursorPos, GetForegroundWindow, GetMessageW,
     GetWindowLongPtrW, IsWindow, IsWindowVisible, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW, ShowWindowAsync,
-    TrackPopupMenuEx, TranslateMessage, ASFW_ANY, EVENT_OBJECT_DESTROY,
+    RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+    ShowWindowAsync, TrackPopupMenuEx, TranslateMessage, ASFW_ANY, EVENT_OBJECT_DESTROY,
     EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZESTART,
-    GWLP_USERDATA, MF_DISABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, OBJID_WINDOW,
-    SW_RESTORE, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_LBUTTONDBLCLK,
+    GWLP_USERDATA, HWND_NOTOPMOST, HWND_TOPMOST, MF_DISABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
+    MSG, OBJID_WINDOW, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_RESTORE, TPM_LEFTALIGN,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLIPBOARDUPDATE, WM_LBUTTONDBLCLK,
     WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_SETTINGCHANGE, WNDCLASSW,
 };
 
@@ -133,6 +137,8 @@ struct SharedCore {
     dock_enabled: AtomicBool,
     quick_switch_auto_follow: AtomicBool,
     clipboard_auto_jump: AtomicBool,
+    clipboard_auto_jump_secs: AtomicU32,
+    last_clipboard_change: Mutex<Option<Instant>>,
     terminal_ctrl_g: AtomicBool,
     auto_follow: Mutex<AutoFollowState>,
 }
@@ -252,6 +258,9 @@ impl SharedCore {
                         if let Ok(hwnd) = FindWindowW(None, w!("RustSearch 设置")) {
                             if !hwnd.is_invalid() {
                                 let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+                                let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+                                let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+                                let _ = SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
                                 let _ = SetForegroundWindow(hwnd);
                             }
                         }
@@ -362,6 +371,7 @@ pub fn run_daemon() {
         initial_config.double_ctrl_enabled,
         initial_config.double_ctrl_ms,
     );
+    keyboard::set_pause_in_fullscreen(initial_config.pause_in_fullscreen);
     keyboard::set_dialog_middle_click_enabled(initial_config.dialog_middle_click_menu);
     keyboard::set_explorer_type_search_enabled(initial_config.explorer_type_to_search);
 
@@ -383,6 +393,8 @@ pub fn run_daemon() {
         dock_enabled: AtomicBool::new(initial_config.dialog_dock_enabled),
         quick_switch_auto_follow: AtomicBool::new(initial_config.quick_switch_auto_follow),
         clipboard_auto_jump: AtomicBool::new(initial_config.clipboard_auto_jump),
+        clipboard_auto_jump_secs: AtomicU32::new(initial_config.clipboard_auto_jump_secs),
+        last_clipboard_change: Mutex::new(None),
         terminal_ctrl_g: AtomicBool::new(initial_config.terminal_ctrl_g),
         auto_follow: Mutex::new(AutoFollowState::default()),
         config: RwLock::new(initial_config),
@@ -439,6 +451,7 @@ pub fn run_daemon() {
             .store(daemon_hwnd.0 as u64, Ordering::SeqCst);
 
         let _ = dock_bar::create(daemon_hwnd, WM_DIALOG_SEARCH);
+        let _ = AddClipboardFormatListener(daemon_hwnd);
         let tray = NativeTray::new(daemon_hwnd);
         let wm_taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
 
@@ -482,6 +495,7 @@ pub fn run_daemon() {
                 let _ = UnhookWinEvent(h);
             }
         }
+        let _ = RemoveClipboardFormatListener(daemon_hwnd);
         core.perform_graceful_shutdown();
         SetWindowLongPtrW(daemon_hwnd, GWLP_USERDATA, 0);
         CoUninitialize();
@@ -575,31 +589,43 @@ fn sync_foreground_state(fg: HWND) {
                 }
             }
         } else if core.clipboard_auto_jump.load(Ordering::Relaxed) {
-            // 2. 若剪贴板里正好是一个有效的本地路径，打开文件框时自动跳转到该目录（同一对话框+同一路径只跳一次，绝不干扰手动浏览）
-            if let Some((ref cp, is_dir)) = clip_path {
-                let target_dir = if is_dir {
-                    Some(cp.clone())
-                } else {
-                    cp.parent().map(|p| p.to_path_buf())
-                };
-                if let Some(dir) = target_dir {
-                    let key = dir.to_string_lossy().to_lowercase();
-                    let should_jump = {
-                        let mut af = core.auto_follow.lock();
-                        let already = af
-                            .last_clipboard_jump
-                            .as_ref()
-                            .map(|(d, k)| *d == fg && *k == key)
-                            .unwrap_or(false);
-                        if already {
-                            false
-                        } else {
-                            af.last_clipboard_jump = Some((fg, key));
-                            true
-                        }
+            // 2. 仅当剪贴板路径在设定有效时长内（默认 60 秒；0 = 不限）刚被复制时，打开文件框才自动跳转一次，
+            // 超时则不自动抢跳，但仍保留底栏置顶卡片供手动点击！
+            let max_age_secs = core.clipboard_auto_jump_secs.load(Ordering::Relaxed);
+            let clipboard_is_fresh = if max_age_secs == 0 {
+                true
+            } else {
+                core.last_clipboard_change
+                    .lock()
+                    .map(|t| t.elapsed() <= Duration::from_secs(max_age_secs as u64))
+                    .unwrap_or(false)
+            };
+            if clipboard_is_fresh {
+                if let Some((ref cp, is_dir)) = clip_path {
+                    let target_dir = if is_dir {
+                        Some(cp.clone())
+                    } else {
+                        cp.parent().map(|p| p.to_path_buf())
                     };
-                    if should_jump {
-                        let _ = switch_file_dialog_dir(fg, edit_hwnd, &dir);
+                    if let Some(dir) = target_dir {
+                        let key = dir.to_string_lossy().to_lowercase();
+                        let should_jump = {
+                            let mut af = core.auto_follow.lock();
+                            let already = af
+                                .last_clipboard_jump
+                                .as_ref()
+                                .map(|(d, k)| *d == fg && *k == key)
+                                .unwrap_or(false);
+                            if already {
+                                false
+                            } else {
+                                af.last_clipboard_jump = Some((fg, key));
+                                true
+                            }
+                        };
+                        if should_jump {
+                            let _ = switch_file_dialog_dir(fg, edit_hwnd, &dir);
+                        }
                     }
                 }
             }
@@ -733,6 +759,10 @@ unsafe extern "system" fn daemon_wnd_proc(
         WM_SETTINGCHANGE => {
             let theme_pref = data.core.config.read().theme.clone();
             dock_bar::refresh_theme(&theme_pref);
+            LRESULT(0)
+        }
+        WM_CLIPBOARDUPDATE => {
+            *data.core.last_clipboard_change.lock() = Some(Instant::now());
             LRESULT(0)
         }
         WM_OPEN_SETTINGS_MSG => {
@@ -961,6 +991,7 @@ fn handle_ipc_command(
             }
             next.save()?;
             keyboard::set_double_ctrl_config(next.double_ctrl_enabled, next.double_ctrl_ms);
+            keyboard::set_pause_in_fullscreen(next.pause_in_fullscreen);
             keyboard::set_dialog_middle_click_enabled(next.dialog_middle_click_menu);
             keyboard::set_explorer_type_search_enabled(next.explorer_type_to_search);
             core.dock_enabled
@@ -969,6 +1000,8 @@ fn handle_ipc_command(
                 .store(next.quick_switch_auto_follow, Ordering::Relaxed);
             core.clipboard_auto_jump
                 .store(next.clipboard_auto_jump, Ordering::Relaxed);
+            core.clipboard_auto_jump_secs
+                .store(next.clipboard_auto_jump_secs, Ordering::Relaxed);
             core.terminal_ctrl_g
                 .store(next.terminal_ctrl_g, Ordering::Relaxed);
             let watch_dirs = next.extra_watch_dirs.clone();

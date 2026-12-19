@@ -286,7 +286,7 @@ export const SettingsView: React.FC<Props> = ({
           <div className="min-w-0">
             <RustSearchWordmark className="text-base block leading-tight" />
             <span className={`text-[11px] ${dark ? "text-zinc-400" : "text-zinc-500"}`}>
-              v{runtime?.version || "0.3.2"}
+              v{runtime?.version || "0.3.3"}
             </span>
           </div>
         </div>
@@ -481,22 +481,60 @@ export const SettingsView: React.FC<Props> = ({
                   />
                 </div>
 
-                <div className="flex items-center justify-between gap-4">
-                  <div>
-                    <div className="text-sm font-medium">
-                      {zh ? "剪贴板路径自动跳转" : "Clipboard Path Auto-Jump"}
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between gap-4">
+                    <div>
+                      <div className="text-sm font-medium">
+                        {zh ? "剪贴板路径自动跳转" : "Clipboard Path Auto-Jump"}
+                      </div>
+                      <div className={`text-xs mt-0.5 ${dark ? "text-zinc-400" : "text-zinc-500"}`}>
+                        {zh
+                          ? "仅在有效时长内新复制的本地路径会自动跳转；超时后不抢跳，仍保留底栏置顶卡片供手动点击"
+                          : "Auto-jump only for paths copied within the active window; older paths stay clickable on the dock"}
+                      </div>
                     </div>
-                    <div className={`text-xs mt-0.5 ${dark ? "text-zinc-400" : "text-zinc-500"}`}>
-                      {zh
-                        ? "剪贴板包含有效本地路径时，打开保存/打开对话框自动跳转到该目录"
-                        : "Auto-jump dialog to valid local path copied in clipboard"}
-                    </div>
+                    <FluentToggle
+                      checked={config.clipboardAutoJump}
+                      onChange={(v) => updateConfig({ clipboardAutoJump: v })}
+                      accentColor={accentColor}
+                    />
                   </div>
-                  <FluentToggle
-                    checked={config.clipboardAutoJump}
-                    onChange={(v) => updateConfig({ clipboardAutoJump: v })}
-                    accentColor={accentColor}
-                  />
+                  {config.clipboardAutoJump && (
+                    <div className="flex items-center justify-between gap-4 pl-3">
+                      <span className={`text-xs ${dark ? "text-zinc-400" : "text-zinc-500"}`}>
+                        {zh ? "自动跳转有效时长" : "Clipboard Freshness Window"}
+                      </span>
+                      <div className={`flex p-0.5 rounded-xl ${dark ? "bg-black/30" : "bg-black/5"}`}>
+                        {[
+                          { v: 30, l: zh ? "30 秒" : "30s" },
+                          { v: 60, l: zh ? "1 分钟" : "1m" },
+                          { v: 180, l: zh ? "3 分钟" : "3m" },
+                          { v: 300, l: zh ? "5 分钟" : "5m" },
+                          { v: 0, l: zh ? "不限" : "Always" },
+                        ].map((opt) => (
+                          <button
+                            key={opt.v}
+                            type="button"
+                            onClick={() => updateConfig({ clipboardAutoJumpSecs: opt.v })}
+                            style={
+                              config.clipboardAutoJumpSecs === opt.v
+                                ? { backgroundColor: accentColor }
+                                : undefined
+                            }
+                            className={`px-2.5 py-1 rounded-lg text-[11px] font-medium cursor-pointer transition ${
+                              config.clipboardAutoJumpSecs === opt.v
+                                ? "text-white shadow-2xs"
+                                : dark
+                                ? "text-zinc-300"
+                                : "text-zinc-600"
+                            }`}
+                          >
+                            {opt.l}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 <div className="flex items-center justify-between gap-4">
@@ -513,6 +551,24 @@ export const SettingsView: React.FC<Props> = ({
                   <FluentToggle
                     checked={config.dialogMiddleClickMenu}
                     onChange={(v) => updateConfig({ dialogMiddleClickMenu: v })}
+                    accentColor={accentColor}
+                  />
+                </div>
+
+                <div className="flex items-center justify-between gap-4">
+                  <div>
+                    <div className="text-sm font-medium">
+                      {zh ? "全屏游戏/视频时自动暂停双击 Ctrl" : "Pause Double-Ctrl in Fullscreen Games"}
+                    </div>
+                    <div className={`text-xs mt-0.5 ${dark ? "text-zinc-400" : "text-zinc-500"}`}>
+                      {zh
+                        ? "检测到独占全屏或无边框全屏游戏时自动免打扰，连按 Ctrl 蹲起绝不弹窗抢焦点、不卡键位"
+                        : "Automatically suppress Double-Ctrl launcher during exclusive or borderless fullscreen games"}
+                    </div>
+                  </div>
+                  <FluentToggle
+                    checked={config.pauseInFullscreen}
+                    onChange={(v) => updateConfig({ pauseInFullscreen: v })}
                     accentColor={accentColor}
                   />
                 </div>

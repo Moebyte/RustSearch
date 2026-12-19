@@ -1,18 +1,26 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_CONTROL, VK_LCONTROL, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RWIN,
 };
+use windows::Win32::UI::Shell::{
+    SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetForegroundWindow, PostMessageW, SetWindowsHookExW, UnhookWindowsHookEx,
-    HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL,
-    WM_KEYDOWN, WM_KEYUP, WM_MBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, GetForegroundWindow, GetWindowLongW, GetWindowRect, PostMessageW,
+    SetWindowsHookExW, UnhookWindowsHookEx, GWL_STYLE, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
+    MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
+    WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WS_CAPTION,
 };
 
 use crate::dialog::get_visible_window_rect;
-use crate::explorer::{is_explorer_file_list_focused, is_native_windows_explorer};
+use crate::explorer::{get_class_name, is_explorer_file_list_focused, is_native_windows_explorer};
 
 const VK_F: u32 = b'F' as u32;
 const VK_G: u32 = b'G' as u32;
@@ -27,6 +35,7 @@ static MSG_EXPLORER_TYPE_SEARCH: AtomicU32 = AtomicU32::new(0);
 
 static DOUBLE_CTRL_ENABLED: AtomicBool = AtomicBool::new(true);
 static DOUBLE_CTRL_WINDOW_MS: AtomicU64 = AtomicU64::new(380);
+static PAUSE_IN_FULLSCREEN: AtomicBool = AtomicBool::new(true);
 static DIALOG_ACTIVE: AtomicBool = AtomicBool::new(false);
 static ACTIVE_DIALOG_HWND: AtomicU64 = AtomicU64::new(0);
 static DIALOG_MIDDLE_CLICK_ENABLED: AtomicBool = AtomicBool::new(true);
@@ -68,6 +77,57 @@ impl Drop for InputHooksGuard {
 pub fn set_double_ctrl_config(enabled: bool, window_ms: u32) {
     DOUBLE_CTRL_ENABLED.store(enabled, Ordering::Relaxed);
     DOUBLE_CTRL_WINDOW_MS.store(window_ms as u64, Ordering::Relaxed);
+}
+
+pub fn set_pause_in_fullscreen(enabled: bool) {
+    PAUSE_IN_FULLSCREEN.store(enabled, Ordering::Relaxed);
+}
+
+/// 检测当前是否处于全屏游戏 / 独占 D3D / 无边框全屏应用或全屏演示状态，避免玩游戏连按 Ctrl 蹲起时误弹搜索窗抢焦点。
+fn is_fullscreen_game_or_app() -> bool {
+    unsafe {
+        if let Ok(state) = SHQueryUserNotificationState() {
+            if state == QUNS_BUSY
+                || state == QUNS_RUNNING_D3D_FULL_SCREEN
+                || state == QUNS_PRESENTATION_MODE
+            {
+                return true;
+            }
+        }
+        // 兼容现代无边框全屏游戏（Borderless Fullscreen）：前台窗口完全铺满整块显示器（压过任务栏）且非桌面宿主
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return false;
+        }
+        let cls = get_class_name(fg);
+        if matches!(
+            cls.as_str(),
+            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+        ) {
+            return false;
+        }
+        let mut rc = RECT::default();
+        if GetWindowRect(fg, &mut rc).is_err() {
+            return false;
+        }
+        let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            return false;
+        }
+        let mon = mi.rcMonitor;
+        let covers_full_monitor =
+            rc.left <= mon.left && rc.top <= mon.top && rc.right >= mon.right && rc.bottom >= mon.bottom;
+        if !covers_full_monitor {
+            return false;
+        }
+        // 排除带标题栏的普通最大化窗口（只拦截真正的无边框全屏游戏/视频/演示窗口）
+        let style = GetWindowLongW(fg, GWL_STYLE) as u32;
+        (style & WS_CAPTION.0) != WS_CAPTION.0
+    }
 }
 
 pub fn set_dialog_middle_click_enabled(enabled: bool) {
@@ -149,7 +209,11 @@ unsafe extern "system" fn kb_ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                             let limit = DOUBLE_CTRL_WINDOW_MS.load(Ordering::Relaxed);
                             if prev > 0 && now.saturating_sub(prev) <= limit {
                                 LAST_CLEAN_CTRL_UP_MS.store(0, Ordering::Relaxed);
-                                post_to_daemon(MSG_OPEN_SEARCH.load(Ordering::Relaxed));
+                                if !(PAUSE_IN_FULLSCREEN.load(Ordering::Relaxed)
+                                    && is_fullscreen_game_or_app())
+                                {
+                                    post_to_daemon(MSG_OPEN_SEARCH.load(Ordering::Relaxed));
+                                }
                             } else {
                                 LAST_CLEAN_CTRL_UP_MS.store(now, Ordering::Relaxed);
                             }
@@ -235,22 +299,34 @@ unsafe extern "system" fn kb_ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
-/// 仅当文件对话框激活且鼠标中键点击在对话框区域内时，弹出 Listary 同款快捷目录菜单。
+/// 1. 按住 Ctrl 期间发生鼠标点击或滚轮缩放时标记组合修饰，彻底杜绝 Ctrl+左键多选 / Ctrl+滚轮缩放误触发双击 Ctrl；
+/// 2. 仅当文件对话框激活且鼠标中键点击在对话框区域内时，弹出 Listary 同款快捷目录菜单。
 unsafe extern "system" fn mouse_ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code >= 0
-        && wparam.0 as u32 == WM_MBUTTONDOWN
-        && DIALOG_ACTIVE.load(Ordering::Relaxed)
-        && DIALOG_MIDDLE_CLICK_ENABLED.load(Ordering::Relaxed)
-    {
-        let dlg_raw = ACTIVE_DIALOG_HWND.load(Ordering::Relaxed);
-        if dlg_raw != 0 {
-            let ms = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
-            let pt: POINT = ms.pt;
-            let dlg = HWND(dlg_raw as *mut _);
-            if let Some(rc) = get_visible_window_rect(dlg) {
-                if pt.x >= rc.left && pt.x <= rc.right && pt.y >= rc.top && pt.y <= rc.bottom {
-                    post_to_daemon(MSG_DIALOG_QUICK_MENU.load(Ordering::Relaxed));
-                    return LRESULT(1);
+    if code >= 0 {
+        let msg = wparam.0 as u32;
+        if CTRL_DOWN.load(Ordering::Relaxed)
+            && matches!(
+                msg,
+                WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_MOUSEWHEEL | WM_MOUSEHWHEEL
+            )
+        {
+            OTHER_KEY_DURING_CTRL.store(true, Ordering::Relaxed);
+        }
+
+        if msg == WM_MBUTTONDOWN
+            && DIALOG_ACTIVE.load(Ordering::Relaxed)
+            && DIALOG_MIDDLE_CLICK_ENABLED.load(Ordering::Relaxed)
+        {
+            let dlg_raw = ACTIVE_DIALOG_HWND.load(Ordering::Relaxed);
+            if dlg_raw != 0 {
+                let ms = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+                let pt: POINT = ms.pt;
+                let dlg = HWND(dlg_raw as *mut _);
+                if let Some(rc) = get_visible_window_rect(dlg) {
+                    if pt.x >= rc.left && pt.x <= rc.right && pt.y >= rc.top && pt.y <= rc.bottom {
+                        post_to_daemon(MSG_DIALOG_QUICK_MENU.load(Ordering::Relaxed));
+                        return LRESULT(1);
+                    }
                 }
             }
         }

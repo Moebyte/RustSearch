@@ -4,7 +4,7 @@ resolver = "2"
 
 [package]
 name = "rustsearch"
-version = "0.3.2"
+version = "0.3.3"
 description = "Ultra-lightweight Rust NTFS MFT file search, launcher, and Windows file dialog enhancer"
 authors = ["Moebyte"]
 edition = "2021"

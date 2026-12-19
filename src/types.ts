@@ -28,10 +28,12 @@ export interface AppConfig {
   autoStart: boolean;
   doubleCtrlEnabled: boolean;
   doubleCtrlMs: number;
+  pauseInFullscreen: boolean;
   searchKeepAliveSecs: number;
   dialogDockEnabled: boolean;
   quickSwitchAutoFollow: boolean;
   clipboardAutoJump: boolean;
+  clipboardAutoJumpSecs: number;
   dialogMiddleClickMenu: boolean;
   explorerTypeToSearch: boolean;
   terminalCtrlG: boolean;

@@ -19,7 +19,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, SetForegroundWindow, SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+    AllowSetForegroundWindow, GetCursorPos, SetForegroundWindow, SetWindowPos, ASFW_ANY,
+    HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
 };
 
 use crate::actions::{FileMetaInfo, FilePreview};
@@ -472,6 +473,10 @@ async fn download_and_install_update(
 
 #[tauri::command]
 fn open_settings_from_search(app: tauri::AppHandle, state: tauri::State<'_, UiState>) {
+    // 搜索窗当前持有系统前台权限，先放行新设置窗抢占前台再通知守护进程拉起设置窗
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
     if let Some(ref ipc) = state.ipc {
         let _ = ipc.call(IpcCommand::OpenSettings);
     }
@@ -685,6 +690,18 @@ pub fn run_ui(
                 .build()?;
 
                 window::apply_win11_window_style(&win, initial_dark, false);
+                let _ = win.unminimize();
+                let _ = win.show();
+                if let Ok(raw) = win.hwnd() {
+                    let hwnd = HWND(raw.0 as *mut _);
+                    unsafe {
+                        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+                        let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+                        let _ = SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+                        let _ = SetForegroundWindow(hwnd);
+                    }
+                }
+                let _ = win.set_focus();
 
                 let app_handle = app.handle().clone();
                 win.on_window_event(move |event| {
