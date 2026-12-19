@@ -6,13 +6,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_CONTROL, VK_LCONTROL, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RWIN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, PostMessageW, SetWindowsHookExW, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT,
-    LLKHF_INJECTED, MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP,
-    WM_MBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, GetForegroundWindow, PostMessageW, SetWindowsHookExW, UnhookWindowsHookEx,
+    HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL,
+    WM_KEYDOWN, WM_KEYUP, WM_MBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 use crate::dialog::get_visible_window_rect;
-use crate::explorer::is_explorer_file_list_focused;
+use crate::explorer::{is_explorer_file_list_focused, is_native_windows_explorer};
 
 const VK_F: u32 = b'F' as u32;
 const VK_G: u32 = b'G' as u32;
@@ -191,10 +191,10 @@ unsafe extern "system" fn kb_ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
             }
         }
 
-        // 3. 资源管理器原地「即输即搜」：仅在文件列表聚焦且无修饰键时拦截首字符（A-Z / 0-9），右下角瞬弹当前目录搜索框！
+        // 3. 资源管理器原地「即输即搜」：直接读取真实 GetForegroundWindow()（不惧事件滞后），
+        // 仅在 Win10/11 资源管理器文件列表聚焦且无修饰键时拦截首字符（A-Z / 0-9），右下角瞬弹当前目录搜索框！
         if msg == WM_KEYDOWN
             && (kb.flags.0 & LLKHF_INJECTED.0) == 0
-            && EXPLORER_ACTIVE.load(Ordering::Relaxed)
             && EXPLORER_TYPE_SEARCH_ENABLED.load(Ordering::Relaxed)
             && ((b'A' as u32..=b'Z' as u32).contains(&vk)
                 || (b'0' as u32..=b'9' as u32).contains(&vk))
@@ -204,28 +204,28 @@ unsafe extern "system" fn kb_ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
             let win = unsafe { GetAsyncKeyState(VK_LWIN.0 as i32) } < 0
                 || unsafe { GetAsyncKeyState(VK_RWIN.0 as i32) } < 0;
             if !ctrl && !alt && !win {
-                let exp_raw = ACTIVE_EXPLORER_HWND.load(Ordering::Relaxed);
-                if exp_raw != 0 {
-                    let exp_hwnd = HWND(exp_raw as *mut _);
-                    if is_explorer_file_list_focused(exp_hwnd) {
-                        let ch = if (b'A' as u32..=b'Z' as u32).contains(&vk) {
-                            ((vk as u8) + 32) as usize
-                        } else {
-                            vk as usize
-                        };
-                        let raw = TARGET_DAEMON_HWND.load(Ordering::Relaxed);
-                        let m = MSG_EXPLORER_TYPE_SEARCH.load(Ordering::Relaxed);
-                        if raw != 0 && m != 0 {
-                            unsafe {
-                                let _ = PostMessageW(
-                                    HWND(raw as *mut _),
-                                    m,
-                                    WPARAM(ch),
-                                    LPARAM(exp_hwnd.0 as isize),
-                                );
-                            }
-                            return LRESULT(1);
+                let fg = unsafe { GetForegroundWindow() };
+                if !fg.0.is_null()
+                    && is_native_windows_explorer(fg)
+                    && is_explorer_file_list_focused(fg)
+                {
+                    let ch = if (b'A' as u32..=b'Z' as u32).contains(&vk) {
+                        ((vk as u8) + 32) as usize
+                    } else {
+                        vk as usize
+                    };
+                    let raw = TARGET_DAEMON_HWND.load(Ordering::Relaxed);
+                    let m = MSG_EXPLORER_TYPE_SEARCH.load(Ordering::Relaxed);
+                    if raw != 0 && m != 0 {
+                        unsafe {
+                            let _ = PostMessageW(
+                                HWND(raw as *mut _),
+                                m,
+                                WPARAM(ch),
+                                LPARAM(fg.0 as isize),
+                            );
                         }
+                        return LRESULT(1);
                     }
                 }
             }

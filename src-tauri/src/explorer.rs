@@ -16,8 +16,9 @@ use windows::Win32::UI::Shell::{
     SHGetNameFromIDList, SID_STopLevelBrowser, SIGDN_FILESYSPATH, ShellWindows,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, FindWindowExW, GetClassNameW, GetGUIThreadInfo, GetParent,
-    GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, GUITHREADINFO,
+    EnumChildWindows, EnumWindows, FindWindowExW, GetAncestor, GetClassNameW, GetGUIThreadInfo,
+    GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, GA_PARENT, GUITHREADINFO,
+    GUI_INMENUMODE,
 };
 
 #[derive(Debug, Clone)]
@@ -82,43 +83,59 @@ pub fn is_native_windows_explorer(hwnd: HWND) -> bool {
 }
 
 /// 无阻塞内核态检查：确认当前资源管理器窗口的输入焦点正位于「文件列表区域」
-/// （DirectUIHWND / SysListView32 且祖先含 SHELLDLL_DefView），
-/// 自动排斥重命名框（Edit）、地址栏、搜索框与左侧导航树，杜绝误触发！
+/// （兼容 Win10/Win11 的 `DUIViewWndClassName -> DirectUIHWND`、`SHELLDLL_DefView -> DirectUIHWND` 与 `SysListView32`），
+/// 同时排除右键菜单模式（`GUI_INMENUMODE`）、文本光标激活态（`hwndCaret != 0`）、重命名框（`Edit`）、地址栏、搜索框与左侧导航树。
 pub fn is_explorer_file_list_focused(top_hwnd: HWND) -> bool {
     if top_hwnd.0.is_null() {
         return false;
     }
     unsafe {
-        let tid = GetWindowThreadProcessId(top_hwnd, None);
-        if tid == 0 {
-            return false;
-        }
+        // 先用 tid=0 读取实际前台线程（兼容 Win11 多标签跨线程宿主），拿不到再回退 top_hwnd 所属线程
         let mut gui = GUITHREADINFO {
             cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
             ..Default::default()
         };
-        if GetGUIThreadInfo(tid, &mut gui).is_err() || gui.hwndFocus.0.is_null() {
+        let got = if GetGUIThreadInfo(0, &mut gui).is_ok() && !gui.hwndFocus.0.is_null() {
+            true
+        } else {
+            let tid = GetWindowThreadProcessId(top_hwnd, None);
+            tid != 0 && GetGUIThreadInfo(tid, &mut gui).is_ok() && !gui.hwndFocus.0.is_null()
+        };
+        if !got {
+            return false;
+        }
+        // 正在右键菜单中或存在文本输入光标（重命名/编辑框/地址栏）时绝不拦截
+        if (gui.flags.0 & GUI_INMENUMODE.0) != 0 || !gui.hwndCaret.0.is_null() {
             return false;
         }
         let focus_cls = get_class_name(gui.hwndFocus);
         if focus_cls != "DirectUIHWND" && focus_cls != "SysListView32" {
             return false;
         }
+        // 反向排除非文件列表区域（如 Ribbon / 地址栏 / 搜索框 / 导航树）
         let mut cur = gui.hwndFocus;
-        for _ in 0..4 {
-            let Ok(parent) = GetParent(cur) else {
-                break;
-            };
-            if parent.0.is_null() {
+        for _ in 0..5 {
+            let parent = GetAncestor(cur, GA_PARENT);
+            if parent.0.is_null() || parent == top_hwnd {
                 break;
             }
-            if get_class_name(parent) == "SHELLDLL_DefView" {
-                return true;
+            let pcls = get_class_name(parent);
+            if matches!(
+                pcls.as_str(),
+                "TravelBand"
+                    | "Address Band Root"
+                    | "Search Box"
+                    | "UniversalSearchBand"
+                    | "UIRibbonCommandBarDock"
+                    | "NetUIHWND"
+                    | "NamespaceTreeControl"
+            ) {
+                return false;
             }
             cur = parent;
         }
+        true
     }
-    false
 }
 
 pub fn get_active_path_for_explorer(target_top_hwnd: HWND) -> Option<PathBuf> {

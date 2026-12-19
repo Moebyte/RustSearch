@@ -85,6 +85,8 @@ struct SearchOpenOpts {
     anchor_bottom: Option<i32>,
 }
 
+unsafe impl Send for SearchOpenOpts {}
+
 #[derive(Default)]
 struct AutoFollowState {
     active_dialog: Option<(HWND, HWND)>,
@@ -124,6 +126,7 @@ struct SharedCore {
     shutting_down: AtomicBool,
     search_child: Mutex<Option<Child>>,
     search_wake_port: AtomicU16,
+    pending_cold_opts: Mutex<Option<SearchOpenOpts>>,
     settings_child: Mutex<Option<Child>>,
     ipc_port: u16,
     ipc_token: String,
@@ -171,6 +174,21 @@ impl SharedCore {
                         let _ = stream.flush();
                         return;
                     }
+                } else if opts.initial_query.is_some() {
+                    // 搜索窗正在首次冷启动（约 200ms）：不杀正在启动的子进程，而是把连敲的字母拼入待发缓冲，
+                    // 等搜索窗就绪注册 wake_port 时瞬间补发完整已敲字符串！
+                    let mut pend = self.pending_cold_opts.lock();
+                    if let Some(ref mut prev) = *pend {
+                        if let Some(ref ch) = opts.initial_query {
+                            let s = prev.initial_query.get_or_insert_with(String::new);
+                            if s.len() < 32 {
+                                s.push_str(ch);
+                            }
+                        }
+                    } else {
+                        *pend = Some(opts);
+                    }
+                    return;
                 }
                 let _ = child.kill();
             }
@@ -214,6 +232,11 @@ impl SharedCore {
             }
             if let Ok(child) = cmd.spawn() {
                 *guard = Some(child);
+                if opts.initial_query.is_some() {
+                    *self.pending_cold_opts.lock() = Some(opts);
+                } else {
+                    *self.pending_cold_opts.lock() = None;
+                }
             }
         }
     }
@@ -369,6 +392,7 @@ pub fn run_daemon() {
         shutting_down: AtomicBool::new(false),
         search_child: Mutex::new(None),
         search_wake_port: AtomicU16::new(0),
+        pending_cold_opts: Mutex::new(None),
         settings_child: Mutex::new(None),
         ipc_port,
         ipc_token: token,
@@ -1005,6 +1029,35 @@ fn handle_ipc_command(
         }
         IpcCommand::RegisterSearchWake(port) => {
             core.search_wake_port.store(port, Ordering::SeqCst);
+            // 若首次冷启动期间用户继续连敲了字母，立刻补发完整查询串！
+            if let Some(pend) = core.pending_cold_opts.lock().take() {
+                if pend
+                    .initial_query
+                    .as_ref()
+                    .map(|q| q.len() > 1)
+                    .unwrap_or(false)
+                {
+                    let payload = serde_json::json!({
+                        "dialogHwnd": pend.dialog_target.map(|(d, _)| d.0 as isize),
+                        "editHwnd": pend.dialog_target.map(|(_, e)| e.0 as isize),
+                        "scopeDir": pend.scope_dir,
+                        "initialQuery": pend.initial_query,
+                        "anchorRight": pend.anchor_right,
+                        "anchorBottom": pend.anchor_bottom,
+                    })
+                    .to_string();
+                    thread::spawn(move || {
+                        thread::sleep(Duration::from_millis(40));
+                        if let Ok(mut stream) = TcpStream::connect_timeout(
+                            &([127, 0, 0, 1], port).into(),
+                            Duration::from_millis(200),
+                        ) {
+                            let _ = stream.write_all(format!("{payload}\n").as_bytes());
+                            let _ = stream.flush();
+                        }
+                    });
+                }
+            }
             Ok(serde_json::Value::Null)
         }
         IpcCommand::ExecuteAction {

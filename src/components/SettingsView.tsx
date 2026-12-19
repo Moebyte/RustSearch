@@ -286,7 +286,7 @@ export const SettingsView: React.FC<Props> = ({
           <div className="min-w-0">
             <RustSearchWordmark className="text-base block leading-tight" />
             <span className={`text-[11px] ${dark ? "text-zinc-400" : "text-zinc-500"}`}>
-              v{runtime?.version || "0.3.0"}
+              v{runtime?.version || "0.3.1"}
             </span>
           </div>
         </div>
