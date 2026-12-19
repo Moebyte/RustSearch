@@ -29,8 +29,8 @@ use crate::service_ctrl::ServiceOverview;
 use crate::theme::{self, SystemTheme};
 use crate::window;
 
-const DEFAULT_BAR_WIDTH_DIP: f64 = 640.0;
-const INITIAL_HEIGHT_DIP: f64 = 60.0;
+const DEFAULT_BAR_WIDTH_DIP: f64 = 620.0;
+const INITIAL_HEIGHT_DIP: f64 = 56.0;
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]

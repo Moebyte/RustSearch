@@ -2344,7 +2344,7 @@ dependencies = [
 
 [[package]]
 name = "rustsearch"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "base64 0.22.1",
  "dirs 6.0.0",
@@ -2370,7 +2370,7 @@ dependencies = [
 
 [[package]]
 name = "rustsearch-service"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "parking_lot",
  "pinyin",

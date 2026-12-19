@@ -15,17 +15,16 @@ export function getText(lang: Lang) {
           "Idle daemon uses ~10 MB (0 WebView2). Search UI sleeps or exits automatically to free WebView2 RAM.",
       },
       search: {
-        placeholder:
-          "RustSearch · Files, Apps, Pinyin, Web (g/bd/gh), !exclude, dm:today, size:>10mb...",
-        dialogPlaceholder:
-          "Search disk files or folders — press Enter to jump file dialog...",
-        scopePlaceholder:
-          "Find in current folder first (with full-disk matches below)...",
+        placeholder: "Search files & apps...",
+        dialogPlaceholder: "Search files or folders...",
+        scopePlaceholder: "Search in this folder...",
         dialogBadge: "Dialog Jump",
         scopeTag: "This Folder",
         learnedTag: "Learned",
-        noMatch:
-          "No matches (try f: folder, ext:pdf, !exclude, dm:today, size:>10mb, or g web search)",
+        helpTitle: "Quick Guide",
+        helpTooltip: "Quick Guide (F1)",
+        settingsTooltip: "Settings",
+        noMatch: "No matches found",
         svcOffline: "Index service not running · Click to install",
         previewHint: "Tab Preview",
         actionsHint: "→ Actions",
@@ -85,15 +84,16 @@ export function getText(lang: Lang) {
         "常驻守护进程仅 ~10 MB（零 WebView2）；搜索框支持智能休眠瞬开，超时自动退出释放全部内存。",
     },
     search: {
-      placeholder:
-        "RustSearch · 搜文件 / 应用 / 全拼 / !排除词 / dm:today / size:>10mb / 算式...",
-      dialogPlaceholder: "搜索全盘文件或文件夹，回车跳转当前文件框...",
-      scopePlaceholder: "优先搜当前文件夹（下方自动附带全盘结果）...",
+      placeholder: "搜索文件与应用...",
+      dialogPlaceholder: "搜索文件或文件夹...",
+      scopePlaceholder: "在当前目录搜索...",
       dialogBadge: "文件框直达",
       scopeTag: "当前目录",
       learnedTag: "记忆置顶",
-      noMatch:
-        "未找到匹配项（支持 f: 文件夹 / ext:pdf / !排除词 / dm:today / size:>10mb / g 谷歌）",
+      helpTitle: "快速上手指南",
+      helpTooltip: "使用帮助 (F1)",
+      settingsTooltip: "打开设置",
+      noMatch: "未找到匹配项",
       svcOffline: "索引服务未运行 · 点此安装",
       previewHint: "Tab 预览",
       actionsHint: "→ 动作",

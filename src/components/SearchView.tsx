@@ -14,6 +14,7 @@ import {
   Folder,
   FolderOpen,
   Globe,
+  HelpCircle,
   Info,
   Search,
   Settings,
@@ -50,13 +51,14 @@ interface ActionSpec {
   icon: React.ReactNode;
 }
 
-const INPUT_BAR_H = 60;
+const INPUT_BAR_H = 56;
 const STATUS_STRIP_H = 30;
 const ROW_H = 50;
 const ACTION_ROW_H = 36;
+const HELP_PANEL_H = 264;
 const MAX_WIN_H = 480;
-const NORMAL_W = 640;
-const PREVIEW_W = 960;
+const NORMAL_W = 620;
+const PREVIEW_W = 940;
 
 function formatCount(n: number): string {
   if (n >= 10_000) return `${(n / 10_000).toFixed(1)}万`;
@@ -164,6 +166,7 @@ export const SearchView: React.FC<Props> = ({
   const [actionIdx, setActionIdx] = useState(0);
   const [previewOpen, setPreviewOpen] = useState(false);
   const [preview, setPreview] = useState<FilePreview | null>(null);
+  const [helpOpen, setHelpOpen] = useState(false);
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
@@ -198,6 +201,7 @@ export const SearchView: React.FC<Props> = ({
       setActionMode(false);
       setPreviewOpen(false);
       setPreview(null);
+      setHelpOpen(false);
       setSelected(0);
       setTimeout(() => {
         const el = inputRef.current;
@@ -242,7 +246,7 @@ export const SearchView: React.FC<Props> = ({
   }, [query, activeScope]);
 
   const hasQuery = query.trim().length > 0;
-  const showPanel = hasQuery || actionMode;
+  const showPanel = hasQuery || actionMode || helpOpen;
   const activeItem = resp.items[selected] ?? null;
 
   const canShowActions = (item: SearchResultItem | null): boolean =>
@@ -250,12 +254,14 @@ export const SearchView: React.FC<Props> = ({
       item && (item.kind === "file" || item.kind === "dir" || item.kind === "app"),
     );
 
-  // 动态调整窗口宽高：底边锚定中下方，向上展开列表；按 Tab 开启预览时平滑扩展宽度至 960px
+  // 动态调整窗口宽高：底边锚定，向上展开列表/帮助卡片；按 Tab 开启预览时平滑扩展宽度
   useEffect(() => {
     let targetH = INPUT_BAR_H;
     let targetW = NORMAL_W;
 
-    if (actionMode && activeItem) {
+    if (helpOpen && !hasQuery) {
+      targetH = INPUT_BAR_H + HELP_PANEL_H;
+    } else if (actionMode && activeItem) {
       const actionCount = meta?.isExecutable ? 11 : 10;
       targetH = Math.min(
         MAX_WIN_H,
@@ -279,6 +285,7 @@ export const SearchView: React.FC<Props> = ({
   }, [
     hasQuery,
     actionMode,
+    helpOpen,
     previewOpen,
     resp.items.length,
     activeItem?.id,
@@ -465,9 +472,19 @@ export const SearchView: React.FC<Props> = ({
       return;
     }
 
+    if (e.key === "F1") {
+      e.preventDefault();
+      if (!hasQuery) {
+        setHelpOpen((v) => !v);
+      }
+      return;
+    }
+
     if (e.key === "Escape") {
       e.preventDefault();
-      if (previewOpen) {
+      if (helpOpen) {
+        setHelpOpen(false);
+      } else if (previewOpen) {
         setPreviewOpen(false);
       } else {
         invoke("close_ui").catch(() => {});
@@ -576,16 +593,155 @@ export const SearchView: React.FC<Props> = ({
   };
 
   const actions = activeItem ? buildActions(activeItem) : [];
+  const zh = language !== "en";
+
+  const quickTips: { syntax: string; label: string; fill?: string }[] = zh
+    ? [
+        { syntax: "f: ", label: "仅搜文件夹", fill: "f: " },
+        { syntax: "ext:pdf ", label: "按扩展名过滤", fill: "ext:pdf " },
+        { syntax: "!排除词", label: "排除指定路径/词", fill: "!node_modules " },
+        { syntax: "dm:today", label: "今天/7天内修改", fill: "dm:today " },
+        { syntax: "size:>10mb", label: "按文件体积筛选", fill: "size:>10mb " },
+        { syntax: "g / bd / gh", label: "网页直搜（谷歌/百度/GH）", fill: "g " },
+        { syntax: "= 算式", label: "内联计算器（回车复制）", fill: "= (128+64)*3" },
+        { syntax: "a: ", label: "仅搜开始菜单应用", fill: "a: " },
+      ]
+    : [
+        { syntax: "f: ", label: "Folders only", fill: "f: " },
+        { syntax: "ext:pdf ", label: "Filter by extension", fill: "ext:pdf " },
+        { syntax: "!exclude", label: "Exclude keyword/path", fill: "!node_modules " },
+        { syntax: "dm:today", label: "Modified today / 7d", fill: "dm:today " },
+        { syntax: "size:>10mb", label: "Filter by file size", fill: "size:>10mb " },
+        { syntax: "g / bd / gh", label: "Web search shortcuts", fill: "g " },
+        { syntax: "= expr", label: "Inline calculator", fill: "= (128+64)*3" },
+        { syntax: "a: ", label: "Start Menu apps only", fill: "a: " },
+      ];
+
+  const shortcutTips: { key: string; desc: string }[] = zh
+    ? [
+        { key: "双击 Ctrl", desc: "随时呼出全局搜索" },
+        { key: "资源管理器直敲", desc: "原地即输即搜当前目录" },
+        { key: "Tab", desc: "Quick Look 快速预览" },
+        { key: "→", desc: "打开文件动作菜单" },
+        { key: "Ctrl + ↵", desc: "在资源管理器定位" },
+        { key: "文件框 Ctrl+G", desc: "瞬切至资源管理器目录" },
+      ]
+    : [
+        { key: "Double Ctrl", desc: "Open global search" },
+        { key: "Type in Explorer", desc: "Find-as-you-type in folder" },
+        { key: "Tab", desc: "Quick Look preview" },
+        { key: "→", desc: "Open file actions menu" },
+        { key: "Ctrl + ↵", desc: "Reveal in Explorer" },
+        { key: "Dialog Ctrl+G", desc: "Jump to active folder" },
+      ];
 
   return (
     <div
-      className={`h-full w-full flex flex-col justify-end border ${
+      className={`h-full w-full flex flex-col justify-end overflow-hidden ${
         dark
-          ? "bg-[#1f222a]/86 text-zinc-100 border-white/15"
-          : "bg-[#f6f8fc]/88 text-zinc-900 border-black/10"
+          ? "bg-[#1c1f26]/86 text-zinc-100"
+          : "bg-white/84 text-zinc-900"
       }`}
     >
-      {showPanel && (
+      {/* 按需展开的新手帮助卡片（点击 ? 或按 F1 切换，开始输入自动收起） */}
+      {helpOpen && !hasQuery && !actionMode && (
+        <div
+          className={`flex-1 min-h-0 flex flex-col justify-between px-4 py-3 overflow-hidden ${
+            dark ? "bg-white/[0.02]" : "bg-slate-50/60"
+          }`}
+        >
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <HelpCircle className="w-3.5 h-3.5" style={{ color: accentColor }} />
+              <span className="text-xs font-semibold tracking-wide">
+                {t.search.helpTitle}
+              </span>
+              {resp.serviceConnected && resp.totalIndexed > 0 && (
+                <span
+                  className={`text-[10.5px] font-mono px-1.5 py-0.5 rounded-md ${
+                    dark ? "bg-white/8 text-zinc-400" : "bg-black/5 text-zinc-500"
+                  }`}
+                >
+                  NTFS {formatCount(resp.totalIndexed)}
+                </span>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => setHelpOpen(false)}
+              className={`p-1 rounded-md transition cursor-pointer ${
+                dark ? "text-zinc-400 hover:bg-white/10" : "text-zinc-400 hover:bg-black/5"
+              }`}
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          <div className="grid grid-cols-2 gap-1.5 my-2">
+            {quickTips.map((tip) => (
+              <button
+                key={tip.syntax}
+                type="button"
+                onClick={() => {
+                  if (tip.fill) {
+                    setHelpOpen(false);
+                    setQuery(tip.fill);
+                    setTimeout(() => {
+                      const el = inputRef.current;
+                      if (el) {
+                        el.focus();
+                        el.setSelectionRange(el.value.length, el.value.length);
+                      }
+                    }, 10);
+                  }
+                }}
+                className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-left transition cursor-pointer ${
+                  dark
+                    ? "bg-white/[0.04] hover:bg-white/[0.09] text-zinc-200"
+                    : "bg-white/85 hover:bg-white text-zinc-700 shadow-2xs ring-1 ring-black/[0.04]"
+                }`}
+              >
+                <code
+                  className="text-[11px] font-mono font-semibold shrink-0"
+                  style={{ color: accentColor }}
+                >
+                  {tip.syntax.trim()}
+                </code>
+                <span
+                  className={`text-[11px] truncate ${
+                    dark ? "text-zinc-400" : "text-zinc-500"
+                  }`}
+                >
+                  {tip.label}
+                </span>
+              </button>
+            ))}
+          </div>
+
+          <div
+            className={`grid grid-cols-3 gap-x-3 gap-y-1 pt-2 border-t text-[10.5px] ${
+              dark
+                ? "border-white/8 text-zinc-400"
+                : "border-black/6 text-zinc-500"
+            }`}
+          >
+            {shortcutTips.map((sc) => (
+              <div key={sc.key} className="flex items-center gap-1.5 truncate">
+                <span
+                  className={`px-1.5 py-0.2 rounded font-mono text-[10px] shrink-0 ${
+                    dark ? "bg-white/10 text-zinc-200" : "bg-black/6 text-zinc-700"
+                  }`}
+                >
+                  {sc.key}
+                </span>
+                <span className="truncate">{sc.desc}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {(hasQuery || actionMode) && (
         <>
           {/* 顶部轻状态栏 */}
           <div
@@ -954,24 +1110,28 @@ export const SearchView: React.FC<Props> = ({
         </>
       )}
 
-      {/* 底部锚定的紧凑搜索栏 */}
+      {/* 底部锚定的极简搜索栏 */}
       <div
-        className={`h-[60px] shrink-0 flex items-center gap-3 px-4 ${
+        className={`h-[56px] shrink-0 flex items-center gap-2.5 px-4 ${
           showPanel
             ? dark
-              ? "border-t border-white/10 bg-white/[0.04]"
-              : "border-t border-black/6 bg-white/80"
-            : dark
-            ? "bg-white/[0.03]"
-            : "bg-white/75"
+              ? "border-t border-white/10 bg-white/[0.03]"
+              : "border-t border-black/[0.06] bg-white/90"
+            : ""
         }`}
       >
-        <Search className="w-5 h-5 shrink-0" style={{ color: accentColor }} />
+        <Search
+          className="w-[18px] h-[18px] shrink-0 opacity-85"
+          style={{ color: accentColor }}
+        />
         <input
           ref={inputRef}
           type="text"
           value={query}
-          onChange={(e) => setQuery(e.target.value)}
+          onChange={(e) => {
+            if (helpOpen) setHelpOpen(false);
+            setQuery(e.target.value);
+          }}
           onKeyDown={onKeyDown}
           autoFocus
           spellCheck={false}
@@ -982,7 +1142,7 @@ export const SearchView: React.FC<Props> = ({
               ? t.search.scopePlaceholder
               : t.search.placeholder
           }
-          className={`flex-1 bg-transparent outline-none text-[16px] font-medium ${
+          className={`flex-1 min-w-0 bg-transparent outline-none text-[15.5px] font-normal tracking-[-0.01em] ${
             dark
               ? "text-white placeholder:text-zinc-500"
               : "text-zinc-900 placeholder:text-zinc-400"
@@ -992,10 +1152,10 @@ export const SearchView: React.FC<Props> = ({
         {activeScope && !context.dialogMode && (
           <span
             title={activeScope}
-            className={`inline-flex items-center gap-1 max-w-[170px] px-2 py-0.5 text-[11px] font-medium rounded-md shrink-0 ${
+            className={`inline-flex items-center gap-1 max-w-[160px] px-2 py-0.5 text-[11px] font-medium rounded-md shrink-0 ${
               dark
                 ? "bg-teal-500/18 text-teal-300 border border-teal-400/25"
-                : "bg-teal-500/12 text-teal-700 border border-teal-500/25"
+                : "bg-teal-500/10 text-teal-700 border border-teal-500/20"
             }`}
           >
             <Folder className="w-3 h-3 shrink-0" />
@@ -1016,35 +1176,45 @@ export const SearchView: React.FC<Props> = ({
           </span>
         )}
 
-        {context.dialogMode ? (
+        {context.dialogMode && (
           <span
             className="px-2 py-0.5 text-[11px] font-semibold rounded-md text-white shrink-0"
             style={{ backgroundColor: accentColor }}
           >
             {t.search.dialogBadge}
           </span>
-        ) : (
-          !showPanel &&
-          resp.serviceConnected &&
-          resp.totalIndexed > 0 && (
-            <span
-              className={`px-2 py-0.5 rounded-md text-[11px] font-mono shrink-0 ${
-                dark ? "bg-white/8 text-zinc-400" : "bg-black/5 text-zinc-500"
-              }`}
-            >
-              {formatCount(resp.totalIndexed)}
-            </span>
-          )
+        )}
+
+        {!hasQuery && !actionMode && (
+          <button
+            type="button"
+            title={t.search.helpTooltip}
+            onClick={() => {
+              setHelpOpen((v) => !v);
+              inputRef.current?.focus();
+            }}
+            className={`p-1.5 rounded-lg transition-colors cursor-pointer shrink-0 ${
+              helpOpen
+                ? dark
+                  ? "bg-white/14 text-white"
+                  : "bg-black/8 text-zinc-900"
+                : dark
+                ? "text-zinc-500 hover:bg-white/10 hover:text-zinc-200"
+                : "text-zinc-400 hover:bg-black/5 hover:text-zinc-700"
+            }`}
+          >
+            <HelpCircle className="w-4 h-4" />
+          </button>
         )}
 
         <button
           type="button"
-          title="Settings"
+          title={t.search.settingsTooltip}
           onClick={() => invoke("open_settings_from_search").catch(() => {})}
           className={`p-1.5 rounded-lg transition-colors cursor-pointer shrink-0 ${
             dark
-              ? "hover:bg-white/10 text-zinc-400 hover:text-zinc-100"
-              : "hover:bg-black/5 text-zinc-500 hover:text-zinc-800"
+              ? "text-zinc-500 hover:bg-white/10 hover:text-zinc-200"
+              : "text-zinc-400 hover:bg-black/5 hover:text-zinc-700"
           }`}
         >
           <Settings className="w-4 h-4" />
