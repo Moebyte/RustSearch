@@ -19,7 +19,11 @@ export function getText(lang: Lang) {
           "RustSearch · Files, Apps, Pinyin, Web (g/bd/gh), !exclude, dm:today, size:>10mb...",
         dialogPlaceholder:
           "Search disk files or folders — press Enter to jump file dialog...",
+        scopePlaceholder:
+          "Find in current folder first (with full-disk matches below)...",
         dialogBadge: "Dialog Jump",
+        scopeTag: "This Folder",
+        learnedTag: "Learned",
         noMatch:
           "No matches (try f: folder, ext:pdf, !exclude, dm:today, size:>10mb, or g web search)",
         svcOffline: "Index service not running · Click to install",
@@ -84,7 +88,10 @@ export function getText(lang: Lang) {
       placeholder:
         "RustSearch · 搜文件 / 应用 / 全拼 / !排除词 / dm:today / size:>10mb / 算式...",
       dialogPlaceholder: "搜索全盘文件或文件夹，回车跳转当前文件框...",
+      scopePlaceholder: "优先搜当前文件夹（下方自动附带全盘结果）...",
       dialogBadge: "文件框直达",
+      scopeTag: "当前目录",
+      learnedTag: "记忆置顶",
       noMatch:
         "未找到匹配项（支持 f: 文件夹 / ext:pdf / !排除词 / dm:today / size:>10mb / g 谷歌）",
       svcOffline: "索引服务未运行 · 点此安装",

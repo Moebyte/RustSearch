@@ -16,7 +16,8 @@ use windows::Win32::UI::Shell::{
     SHGetNameFromIDList, SID_STopLevelBrowser, SIGDN_FILESYSPATH, ShellWindows,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, FindWindowExW, GetClassNameW, GetWindowTextW, IsWindowVisible,
+    EnumChildWindows, EnumWindows, FindWindowExW, GetClassNameW, GetGUIThreadInfo, GetParent,
+    GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, GUITHREADINFO,
 };
 
 #[derive(Debug, Clone)]
@@ -73,6 +74,51 @@ pub fn is_explorer_window(hwnd: HWND) -> bool {
         class.as_str(),
         "CabinetWClass" | "ExploreWClass" | "TTOTAL_CMD" | "dopus.lister"
     )
+}
+
+pub fn is_native_windows_explorer(hwnd: HWND) -> bool {
+    let class = get_class_name(hwnd);
+    matches!(class.as_str(), "CabinetWClass" | "ExploreWClass")
+}
+
+/// 无阻塞内核态检查：确认当前资源管理器窗口的输入焦点正位于「文件列表区域」
+/// （DirectUIHWND / SysListView32 且祖先含 SHELLDLL_DefView），
+/// 自动排斥重命名框（Edit）、地址栏、搜索框与左侧导航树，杜绝误触发！
+pub fn is_explorer_file_list_focused(top_hwnd: HWND) -> bool {
+    if top_hwnd.0.is_null() {
+        return false;
+    }
+    unsafe {
+        let tid = GetWindowThreadProcessId(top_hwnd, None);
+        if tid == 0 {
+            return false;
+        }
+        let mut gui = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if GetGUIThreadInfo(tid, &mut gui).is_err() || gui.hwndFocus.0.is_null() {
+            return false;
+        }
+        let focus_cls = get_class_name(gui.hwndFocus);
+        if focus_cls != "DirectUIHWND" && focus_cls != "SysListView32" {
+            return false;
+        }
+        let mut cur = gui.hwndFocus;
+        for _ in 0..4 {
+            let Ok(parent) = GetParent(cur) else {
+                break;
+            };
+            if parent.0.is_null() {
+                break;
+            }
+            if get_class_name(parent) == "SHELLDLL_DefView" {
+                return true;
+            }
+            cur = parent;
+        }
+    }
+    false
 }
 
 pub fn get_active_path_for_explorer(target_top_hwnd: HWND) -> Option<PathBuf> {

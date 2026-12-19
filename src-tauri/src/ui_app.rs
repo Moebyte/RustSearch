@@ -39,6 +39,8 @@ pub struct LaunchContext {
     pub dialog_mode: bool,
     pub dialog_hwnd: Option<isize>,
     pub edit_hwnd: Option<isize>,
+    pub scope_dir: Option<String>,
+    pub initial_query: Option<String>,
     pub initial_tab: Option<String>,
     pub auto_check_update: bool,
 }
@@ -48,6 +50,8 @@ struct SearchAnchor {
     work_left: i32,
     work_right: i32,
     work_top: i32,
+    work_bottom: i32,
+    anchor_right: Option<i32>,
     anchor_bottom: i32,
     scale: f64,
 }
@@ -67,10 +71,22 @@ fn resolve_is_dark(cfg: &AppConfig, sys: &SystemTheme) -> bool {
     cfg.theme == "dark" || (cfg.theme == "system" && sys.is_dark)
 }
 
-fn compute_anchor_for_cursor(hwnd: HWND) -> Option<SearchAnchor> {
+fn compute_anchor(
+    hwnd: HWND,
+    custom_right: Option<i32>,
+    custom_bottom: Option<i32>,
+) -> Option<SearchAnchor> {
     unsafe {
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
+        let pt = if let (Some(r), Some(b)) = (custom_right, custom_bottom) {
+            POINT {
+                x: r.saturating_sub(120),
+                y: b.saturating_sub(60),
+            }
+        } else {
+            let mut p = POINT::default();
+            let _ = GetCursorPos(&mut p);
+            p
+        };
         let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
         let mut mi = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -82,11 +98,17 @@ fn compute_anchor_for_cursor(hwnd: HWND) -> Option<SearchAnchor> {
         let work = mi.rcWork;
         let dpi = GetDpiForWindow(hwnd);
         let scale = if dpi == 0 { 1.0 } else { dpi as f64 / 96.0 };
-        let anchor_bottom = work.top + ((work.bottom - work.top) as f64 * 0.78).round() as i32;
+        let anchor_bottom = custom_bottom
+            .map(|b| b.clamp(work.top + 120, work.bottom - 12))
+            .unwrap_or_else(|| {
+                work.top + ((work.bottom - work.top) as f64 * 0.78).round() as i32
+            });
         Some(SearchAnchor {
             work_left: work.left,
             work_right: work.right,
             work_top: work.top,
+            work_bottom: work.bottom,
+            anchor_right: custom_right,
             anchor_bottom,
             scale,
         })
@@ -96,8 +118,13 @@ fn compute_anchor_for_cursor(hwnd: HWND) -> Option<SearchAnchor> {
 fn position_search_window(hwnd: HWND, anchor: SearchAnchor, width_dip: f64, height_dip: f64, show: bool) {
     let w_px = (width_dip.clamp(520.0, 1060.0) * anchor.scale).round() as i32;
     let h_px = (height_dip.clamp(56.0, 520.0) * anchor.scale).round() as i32;
-    let x = anchor.work_left + ((anchor.work_right - anchor.work_left) - w_px) / 2;
-    let y = (anchor.anchor_bottom - h_px).max(anchor.work_top + 12);
+    let x = if let Some(ar) = anchor.anchor_right {
+        (ar - w_px).clamp(anchor.work_left + 12, (anchor.work_right - w_px - 12).max(anchor.work_left + 12))
+    } else {
+        anchor.work_left + ((anchor.work_right - anchor.work_left) - w_px) / 2
+    };
+    let max_bottom = anchor.work_bottom - 12;
+    let y = (anchor.anchor_bottom.min(max_bottom) - h_px).max(anchor.work_top + 12);
     let flags = if show { SWP_SHOWWINDOW } else { SWP_NOACTIVATE };
     unsafe {
         let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w_px, h_px, flags);
@@ -135,12 +162,7 @@ fn dismiss_search_window(app: &tauri::AppHandle) {
     });
 }
 
-fn wake_search_window(
-    app: &tauri::AppHandle,
-    win: &WebviewWindow,
-    dialog_hwnd: Option<isize>,
-    edit_hwnd: Option<isize>,
-) {
+fn wake_search_window(app: &tauri::AppHandle, win: &WebviewWindow, wp: WakePayload) {
     let state = app.state::<UiState>();
 
     // 拉取最新配置以同步深浅色主题和休眠时长
@@ -158,9 +180,11 @@ fn wake_search_window(
 
     let next_ctx = {
         let mut ctx = state.context.lock();
-        ctx.dialog_hwnd = dialog_hwnd;
-        ctx.edit_hwnd = edit_hwnd;
-        ctx.dialog_mode = dialog_hwnd.is_some() && edit_hwnd.is_some();
+        ctx.dialog_hwnd = wp.dialog_hwnd;
+        ctx.edit_hwnd = wp.edit_hwnd;
+        ctx.dialog_mode = wp.dialog_hwnd.is_some() && wp.edit_hwnd.is_some();
+        ctx.scope_dir = wp.scope_dir;
+        ctx.initial_query = wp.initial_query;
         ctx.clone()
     };
 
@@ -171,7 +195,7 @@ fn wake_search_window(
 
     if let Ok(raw) = win.hwnd() {
         let hwnd = HWND(raw.0 as *mut _);
-        if let Some(anchor) = compute_anchor_for_cursor(hwnd) {
+        if let Some(anchor) = compute_anchor(hwnd, wp.anchor_right, wp.anchor_bottom) {
             *state.search_anchor.lock() = Some(anchor);
             position_search_window(hwnd, anchor, DEFAULT_BAR_WIDTH_DIP, INITIAL_HEIGHT_DIP, true);
         }
@@ -294,6 +318,7 @@ fn search_query(
     state: tauri::State<'_, UiState>,
     query: String,
     limit: Option<usize>,
+    scope_dir: Option<String>,
 ) -> Result<SearchResponse, String> {
     let lim = limit.unwrap_or(24);
     let dialog_mode = state.context.lock().dialog_mode;
@@ -302,6 +327,7 @@ fn search_query(
             query,
             limit: lim,
             dialog_mode,
+            scope_dir,
         })?;
         serde_json::from_value(val).map_err(|e| e.to_string())
     } else {
@@ -367,6 +393,7 @@ fn open_result_item(
     kind: String,
     is_dir: bool,
     reveal_in_explorer: Option<bool>,
+    query: Option<String>,
 ) -> Result<(), String> {
     let (dlg, edit) = {
         let ctx = state.context.lock();
@@ -380,6 +407,7 @@ fn open_result_item(
             reveal_in_explorer: reveal_in_explorer.unwrap_or(false),
             dialog_hwnd: dlg,
             edit_hwnd: edit,
+            query,
         })?;
     }
     dismiss_search_window(&app);
@@ -483,19 +511,28 @@ fn set_search_window_size(
     position_search_window(HWND(raw.0 as *mut _), anchor, w, height_dip, false);
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct WakePayload {
     dialog_hwnd: Option<isize>,
     edit_hwnd: Option<isize>,
+    scope_dir: Option<String>,
+    initial_query: Option<String>,
+    anchor_right: Option<i32>,
+    anchor_bottom: Option<i32>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_ui(
     mode: &str,
     port: u16,
     token: String,
     dialog_hwnd: Option<isize>,
     edit_hwnd: Option<isize>,
+    scope_dir: Option<String>,
+    initial_query: Option<String>,
+    anchor_right: Option<i32>,
+    anchor_bottom: Option<i32>,
     initial_tab: Option<String>,
     auto_check_update: bool,
 ) {
@@ -519,6 +556,8 @@ pub fn run_ui(
         dialog_mode: dialog_hwnd.is_some() && edit_hwnd.is_some(),
         dialog_hwnd,
         edit_hwnd,
+        scope_dir,
+        initial_query,
         initial_tab,
         auto_check_update,
     };
@@ -557,7 +596,7 @@ pub fn run_ui(
 
                 if let Ok(raw) = win.hwnd() {
                     let hwnd = HWND(raw.0 as *mut _);
-                    if let Some(anchor) = compute_anchor_for_cursor(hwnd) {
+                    if let Some(anchor) = compute_anchor(hwnd, anchor_right, anchor_bottom) {
                         *app.state::<UiState>().search_anchor.lock() = Some(anchor);
                         position_search_window(
                             hwnd,
@@ -587,14 +626,11 @@ pub fn run_ui(
                                 let mut reader = BufReader::new(&stream);
                                 if reader.read_line(&mut line).is_ok() {
                                     let wp = serde_json::from_str::<WakePayload>(line.trim())
-                                        .unwrap_or(WakePayload {
-                                            dialog_hwnd: None,
-                                            edit_hwnd: None,
-                                        });
+                                        .unwrap_or_default();
                                     let ah = app_handle.clone();
                                     let _ = app_handle.run_on_main_thread(move || {
                                         if let Some(w) = ah.get_webview_window("search") {
-                                            wake_search_window(&ah, &w, wp.dialog_hwnd, wp.edit_hwnd);
+                                            wake_search_window(&ah, &w, wp);
                                         }
                                     });
                                 }

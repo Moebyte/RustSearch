@@ -433,6 +433,63 @@ impl MftEngine {
             })
             .collect();
 
+        // 1-typo 拼写容错回退（仅当常规严格命中 < 8 条且查询为长度 ≥ 4 的 ASCII 词时触发，常规查询零开销）
+        if candidates.len() < 8 && q_str.is_ascii() && q_str.len() >= 4 {
+            let typo_candidates: Vec<(i32, usize, usize)> = st
+                .volumes
+                .par_iter()
+                .enumerate()
+                .flat_map_iter(|(vol_idx, vol)| {
+                    let arena = &vol.arena;
+                    vol.entries
+                        .par_chunks(8192)
+                        .enumerate()
+                        .flat_map_iter(move |(chunk_idx, chunk)| {
+                            let base_offset = chunk_idx * 8192;
+                            let mut lower_buf = String::with_capacity(96);
+                            let mut local: Vec<(i32, usize, usize)> = Vec::new();
+                            for (i, node) in chunk.iter().enumerate() {
+                                if node.is_deleted() {
+                                    continue;
+                                }
+                                let is_dir = node.is_dir();
+                                if (folders_only && !is_dir) || (files_only && is_dir) {
+                                    continue;
+                                }
+                                // 允许字符掩码至多缺失 1 位，快速剪枝 99%+ 无关节点
+                                if (q_mask & !node.char_mask).count_ones() > 1 {
+                                    continue;
+                                }
+                                let name = vol.node_name_from(arena, node);
+                                if !name.is_ascii() {
+                                    continue;
+                                }
+                                let name_len = name.len();
+                                if name_len + 1 < q_str.len() || name_len > q_str.len() + 28 {
+                                    continue;
+                                }
+                                to_lower_into(name, &mut lower_buf);
+                                if let Some(ext) = ext_ref {
+                                    if !lower_buf.ends_with(ext) {
+                                        continue;
+                                    }
+                                }
+                                if let Some(sc) = score_one_typo(q_str, &lower_buf, is_dir) {
+                                    local.push((sc, vol_idx, base_offset + i));
+                                }
+                            }
+                            if local.len() > 24 {
+                                local.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+                                local.truncate(24);
+                            }
+                            local.into_iter()
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            candidates.extend(typo_candidates);
+        }
+
         if candidates.len() > pool_cap {
             candidates.select_nth_unstable_by(pool_cap, |a, b| b.0.cmp(&a.0));
             candidates.truncate(pool_cap);
@@ -1478,6 +1535,66 @@ fn scan_volume_mft(drive: char) -> Result<VolumeIndex, String> {
     vol.entries.shrink_to_fit();
     vol.arena.shrink_to_fit();
     Ok(vol)
+}
+
+fn is_within_one_typo_ascii(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let la = ab.len();
+    let lb = bb.len();
+    if la < 4 || lb < 4 || la.abs_diff(lb) > 1 {
+        return false;
+    }
+    let mut i = 0;
+    let mut j = 0;
+    let mut edits = 0;
+    while i < la && j < lb {
+        if ab[i] == bb[j] {
+            i += 1;
+            j += 1;
+        } else {
+            edits += 1;
+            if edits > 1 {
+                return false;
+            }
+            if la == lb {
+                if i + 1 < la && ab[i] == bb[j + 1] && ab[i + 1] == bb[j] {
+                    i += 2;
+                    j += 2;
+                } else {
+                    i += 1;
+                    j += 1;
+                }
+            } else if la > lb {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+    }
+    if i < la || j < lb {
+        edits += 1;
+    }
+    edits <= 1
+}
+
+fn score_one_typo(q: &str, name_lower: &str, is_dir: bool) -> Option<i32> {
+    let dir_bonus = if is_dir { 120 } else { 0 };
+    let stem = name_lower
+        .rsplit_once('.')
+        .map(|(s, _)| s)
+        .unwrap_or(name_lower);
+    if is_within_one_typo_ascii(q, stem) || is_within_one_typo_ascii(q, name_lower) {
+        return Some(540 + dir_bonus - name_lower.len() as i32);
+    }
+    let max_w = (q.len() + 1).min(stem.len());
+    let min_w = q.len().saturating_sub(1);
+    for w in min_w..=max_w {
+        if w >= 4 && is_within_one_typo_ascii(q, &stem[..w]) {
+            return Some(460 + dir_bonus - name_lower.len() as i32);
+        }
+    }
+    None
 }
 
 fn parse_usn_records<F: FnMut(&USN_RECORD_V2, String)>(data: &[u8], mut on_record: F) {

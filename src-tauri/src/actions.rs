@@ -185,6 +185,8 @@ pub fn match_web_and_direct(query: &str, rules: &[WebSearchRule]) -> Vec<SearchR
             score: 950_000,
             icon: None,
             is_favorite: false,
+            in_scope: false,
+            learned: false,
         });
     }
 
@@ -207,6 +209,8 @@ pub fn match_web_and_direct(query: &str, rules: &[WebSearchRule]) -> Vec<SearchR
                 score: 920_000,
                 icon: None,
                 is_favorite: false,
+                in_scope: false,
+                learned: false,
             });
         }
     }
@@ -230,6 +234,8 @@ pub fn match_web_and_direct(query: &str, rules: &[WebSearchRule]) -> Vec<SearchR
                         score: 900_000,
                         icon: None,
                         is_favorite: false,
+                        in_scope: false,
+                        learned: false,
                     });
                 }
             }
@@ -322,6 +328,8 @@ pub fn match_system_commands(query: &str) -> Vec<SearchResultItem> {
                 score: if exact { 4500 } else { 1550 },
                 icon: None,
                 is_favorite: false,
+                in_scope: false,
+                learned: false,
             });
         }
     }
@@ -469,6 +477,8 @@ pub fn match_custom_commands(query: &str, cmds: &[CustomCommand]) -> Vec<SearchR
                 score: if ckw == kw { 4800 } else { 1500 },
                 icon: None,
                 is_favorite: false,
+                in_scope: false,
+                learned: false,
             });
         }
     }

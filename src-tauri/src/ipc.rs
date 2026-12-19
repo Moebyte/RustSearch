@@ -42,6 +42,8 @@ pub enum IpcCommand {
         query: String,
         limit: usize,
         dialog_mode: bool,
+        #[serde(default)]
+        scope_dir: Option<String>,
     },
     OpenItem {
         path: String,
@@ -50,6 +52,8 @@ pub enum IpcCommand {
         reveal_in_explorer: bool,
         dialog_hwnd: Option<isize>,
         edit_hwnd: Option<isize>,
+        #[serde(default)]
+        query: Option<String>,
     },
     CopyText(String),
     GetFileMeta(String),

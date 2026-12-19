@@ -40,6 +40,7 @@ pub struct AppConfig {
     pub quick_switch_auto_follow: bool,
     pub clipboard_auto_jump: bool,
     pub dialog_middle_click_menu: bool,
+    pub explorer_type_to_search: bool,
     pub terminal_ctrl_g: bool,
     pub max_results: usize,
     pub exclude_patterns: Vec<String>,
@@ -104,6 +105,7 @@ impl Default for AppConfig {
             quick_switch_auto_follow: true,
             clipboard_auto_jump: true,
             dialog_middle_click_menu: true,
+            explorer_type_to_search: true,
             terminal_ctrl_g: true,
             max_results: 24,
             exclude_patterns: vec![

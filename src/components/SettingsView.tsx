@@ -286,7 +286,7 @@ export const SettingsView: React.FC<Props> = ({
           <div className="min-w-0">
             <RustSearchWordmark className="text-base block leading-tight" />
             <span className={`text-[11px] ${dark ? "text-zinc-400" : "text-zinc-500"}`}>
-              v{runtime?.version || "0.2.0"}
+              v{runtime?.version || "0.3.0"}
             </span>
           </div>
         </div>
@@ -513,6 +513,24 @@ export const SettingsView: React.FC<Props> = ({
                   <FluentToggle
                     checked={config.dialogMiddleClickMenu}
                     onChange={(v) => updateConfig({ dialogMiddleClickMenu: v })}
+                    accentColor={accentColor}
+                  />
+                </div>
+
+                <div className="flex items-center justify-between gap-4">
+                  <div>
+                    <div className="text-sm font-medium">
+                      {zh ? "资源管理器原地「即输即搜」" : "Explorer Find-as-you-Type"}
+                    </div>
+                    <div className={`text-xs mt-0.5 ${dark ? "text-zinc-400" : "text-zinc-500"}`}>
+                      {zh
+                        ? "在资源管理器文件列表直接敲字母/数字，右下角瞬弹当前目录搜索框（重命名与地址栏自动避让）"
+                        : "Start typing in Explorer file list to search current folder at bottom-right"}
+                    </div>
+                  </div>
+                  <FluentToggle
+                    checked={config.explorerTypeToSearch}
+                    onChange={(v) => updateConfig({ explorerTypeToSearch: v })}
                     accentColor={accentColor}
                   />
                 </div>

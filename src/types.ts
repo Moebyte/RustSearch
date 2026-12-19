@@ -33,6 +33,7 @@ export interface AppConfig {
   quickSwitchAutoFollow: boolean;
   clipboardAutoJump: boolean;
   dialogMiddleClickMenu: boolean;
+  explorerTypeToSearch: boolean;
   terminalCtrlG: boolean;
   maxResults: number;
   excludePatterns: string[];
@@ -81,6 +82,8 @@ export interface LaunchContext {
   dialogMode: boolean;
   dialogHwnd: number | null;
   editHwnd: number | null;
+  scopeDir?: string | null;
+  initialQuery?: string | null;
   initialTab?: string | null;
   autoCheckUpdate?: boolean;
 }
@@ -95,6 +98,8 @@ export interface SearchResultItem {
   score: number;
   icon: string | null;
   isFavorite: boolean;
+  inScope?: boolean;
+  learned?: boolean;
 }
 
 export interface SearchResponse {

@@ -25,7 +25,23 @@ pub fn run() {
         let token = find_arg(&args, "--ipc-token").unwrap_or_default();
         let dlg = find_arg(&args, "--dialog-hwnd").and_then(|v| v.parse::<isize>().ok());
         let edit = find_arg(&args, "--edit-hwnd").and_then(|v| v.parse::<isize>().ok());
-        ui_app::run_ui("search", port, token, dlg, edit, None, false);
+        let scope_dir = find_arg(&args, "--scope-dir");
+        let initial_query = find_arg(&args, "--initial-query");
+        let anchor_right = find_arg(&args, "--anchor-right").and_then(|v| v.parse::<i32>().ok());
+        let anchor_bottom = find_arg(&args, "--anchor-bottom").and_then(|v| v.parse::<i32>().ok());
+        ui_app::run_ui(
+            "search",
+            port,
+            token,
+            dlg,
+            edit,
+            scope_dir,
+            initial_query,
+            anchor_right,
+            anchor_bottom,
+            None,
+            false,
+        );
         return;
     }
 
@@ -36,7 +52,19 @@ pub fn run() {
         let token = find_arg(&args, "--ipc-token").unwrap_or_default();
         let tab = find_arg(&args, "--tab");
         let auto_check = args.iter().any(|a| a == "--auto-check-update");
-        ui_app::run_ui("settings", port, token, None, None, tab, auto_check);
+        ui_app::run_ui(
+            "settings",
+            port,
+            token,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            tab,
+            auto_check,
+        );
         return;
     }
 

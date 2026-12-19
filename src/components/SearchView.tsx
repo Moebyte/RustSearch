@@ -19,9 +19,11 @@ import {
   Settings,
   Shield,
   ShieldAlert,
+  Sparkles,
   Star,
   Terminal,
   Trash2,
+  X,
 } from "lucide-react";
 import { getText, type Lang } from "../i18n";
 import type {
@@ -146,7 +148,10 @@ export const SearchView: React.FC<Props> = ({
   onContextUpdate,
 }) => {
   const t = getText(language);
-  const [query, setQuery] = useState("");
+  const [query, setQuery] = useState(context.initialQuery || "");
+  const [activeScope, setActiveScope] = useState<string | null>(
+    context.scopeDir || null,
+  );
   const [resp, setResp] = useState<SearchResponse>({
     items: [],
     elapsedMs: 0,
@@ -163,17 +168,44 @@ export const SearchView: React.FC<Props> = ({
   const inputRef = useRef<HTMLInputElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
   const reqIdRef = useRef(0);
+  const initSyncedRef = useRef(false);
 
-  // 监听智能休眠唤醒事件：<16ms 重置输入框并聚焦！
+  // 冷启动异步拉取 LaunchContext 后，补同步 initialQuery 与 scopeDir（用于资源管理器原地即输即搜）
+  useEffect(() => {
+    if (!initSyncedRef.current && (context.initialQuery || context.scopeDir)) {
+      initSyncedRef.current = true;
+      if (context.scopeDir) setActiveScope(context.scopeDir);
+      if (context.initialQuery) {
+        setQuery(context.initialQuery);
+        setTimeout(() => {
+          const el = inputRef.current;
+          if (el) {
+            el.focus();
+            el.setSelectionRange(el.value.length, el.value.length);
+          }
+        }, 20);
+      }
+    }
+  }, [context.initialQuery, context.scopeDir]);
+
+  // 监听智能休眠唤醒事件：<16ms 重置输入框、同步作用域/首字母并聚焦！
   useEffect(() => {
     const unlistenPromise = listen<LaunchContext>("rustsearch://wake", (ev) => {
       onContextUpdate(ev.payload);
-      setQuery("");
+      const nextQ = ev.payload.initialQuery || "";
+      setActiveScope(ev.payload.scopeDir || null);
+      setQuery(nextQ);
       setActionMode(false);
       setPreviewOpen(false);
       setPreview(null);
       setSelected(0);
-      setTimeout(() => inputRef.current?.focus(), 10);
+      setTimeout(() => {
+        const el = inputRef.current;
+        if (el) {
+          el.focus();
+          el.setSelectionRange(nextQ.length, nextQ.length);
+        }
+      }, 10);
     });
     return () => {
       unlistenPromise.then((fn) => fn()).catch(() => {});
@@ -182,13 +214,23 @@ export const SearchView: React.FC<Props> = ({
 
   useEffect(() => {
     inputRef.current?.focus();
-    const timer = setTimeout(() => inputRef.current?.focus(), 40);
+    const timer = setTimeout(() => {
+      const el = inputRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(el.value.length, el.value.length);
+      }
+    }, 40);
     return () => clearTimeout(timer);
   }, []);
 
   useEffect(() => {
     const id = ++reqIdRef.current;
-    invoke<SearchResponse>("search_query", { query, limit: 24 })
+    invoke<SearchResponse>("search_query", {
+      query,
+      limit: 24,
+      scopeDir: activeScope,
+    })
       .then((res) => {
         if (id === reqIdRef.current) {
           setResp(res);
@@ -197,7 +239,7 @@ export const SearchView: React.FC<Props> = ({
         }
       })
       .catch(() => {});
-  }, [query]);
+  }, [query, activeScope]);
 
   const hasQuery = query.trim().length > 0;
   const showPanel = hasQuery || actionMode;
@@ -348,11 +390,13 @@ export const SearchView: React.FC<Props> = ({
   };
 
   const openItem = (item: SearchResultItem, reveal = false) => {
+    const trimmedQ = query.trim();
     invoke("open_result_item", {
       path: item.path,
       kind: item.kind,
       isDir: item.isDir,
       revealInExplorer: reveal,
+      query: trimmedQ.length > 0 ? trimmedQ : null,
     }).catch(() => {});
   };
 
@@ -412,6 +456,12 @@ export const SearchView: React.FC<Props> = ({
         if (act) runAction(act.id);
         return;
       }
+      return;
+    }
+
+    if (e.key === "Backspace" && query.length === 0 && activeScope) {
+      e.preventDefault();
+      setActiveScope(null);
       return;
     }
 
@@ -733,6 +783,17 @@ export const SearchView: React.FC<Props> = ({
                             {item.isFavorite && (
                               <Star className="w-3.5 h-3.5 text-amber-400 fill-amber-400 shrink-0" />
                             )}
+                            {item.inScope && (
+                              <span className="px-1.5 py-0.2 text-[10px] font-semibold rounded bg-teal-500/15 text-teal-600 dark:text-teal-300 shrink-0">
+                                {t.search.scopeTag}
+                              </span>
+                            )}
+                            {item.learned && (
+                              <span className="inline-flex items-center gap-0.5 px-1.5 py-0.2 text-[10px] font-semibold rounded bg-amber-500/15 text-amber-600 dark:text-amber-300 shrink-0">
+                                <Sparkles className="w-2.5 h-2.5" />
+                                {t.search.learnedTag}
+                              </span>
+                            )}
                             {item.kind === "app" && (
                               <span className="px-1.5 py-0.2 text-[10px] font-medium rounded bg-blue-500/15 text-blue-500 shrink-0">
                                 {t.search.appTag}
@@ -917,6 +978,8 @@ export const SearchView: React.FC<Props> = ({
           placeholder={
             context.dialogMode
               ? t.search.dialogPlaceholder
+              : activeScope
+              ? t.search.scopePlaceholder
               : t.search.placeholder
           }
           className={`flex-1 bg-transparent outline-none text-[16px] font-medium ${
@@ -925,6 +988,33 @@ export const SearchView: React.FC<Props> = ({
               : "text-zinc-900 placeholder:text-zinc-400"
           }`}
         />
+
+        {activeScope && !context.dialogMode && (
+          <span
+            title={activeScope}
+            className={`inline-flex items-center gap-1 max-w-[170px] px-2 py-0.5 text-[11px] font-medium rounded-md shrink-0 ${
+              dark
+                ? "bg-teal-500/18 text-teal-300 border border-teal-400/25"
+                : "bg-teal-500/12 text-teal-700 border border-teal-500/25"
+            }`}
+          >
+            <Folder className="w-3 h-3 shrink-0" />
+            <span className="truncate">
+              {activeScope.split(/[\\/]/).filter(Boolean).pop() || activeScope}
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveScope(null);
+                inputRef.current?.focus();
+              }}
+              className="opacity-70 hover:opacity-100 cursor-pointer"
+              title="切换全盘搜索"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          </span>
+        )}
 
         {context.dialogMode ? (
           <span

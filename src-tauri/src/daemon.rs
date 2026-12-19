@@ -46,9 +46,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::actions;
 use crate::apps::{try_eval_calc, LocalCatalog, SearchResultItem};
 use crate::config::AppConfig;
-use crate::dialog::{find_file_dialog_edit, switch_file_dialog_dir, switch_file_dialog_to_file};
+use crate::dialog::{
+    find_file_dialog_edit, get_visible_window_rect, switch_file_dialog_dir,
+    switch_file_dialog_to_file,
+};
 use crate::dock_bar;
-use crate::explorer::{get_active_path_for_explorer, get_explorer_tabs, is_explorer_window};
+use crate::explorer::{
+    get_active_path_for_explorer, get_explorer_tabs, is_explorer_window,
+    is_native_windows_explorer,
+};
 use crate::icon_cache::IconCache;
 use crate::ipc::{generate_session_token, spawn_ipc_server, IpcCommand, RuntimeInfo, SearchResponse};
 use crate::keyboard;
@@ -68,6 +74,16 @@ const WM_TERMINAL_QUICK_CD: u32 = WM_APP + 24;
 const WM_DIALOG_QUICK_MENU: u32 = WM_APP + 25;
 const WM_AUTO_FOLLOW_SWITCH: u32 = WM_APP + 26;
 const WM_GRACEFUL_QUIT_MSG: u32 = WM_APP + 27;
+const WM_EXPLORER_TYPE_SEARCH: u32 = WM_APP + 28;
+
+#[derive(Default)]
+struct SearchOpenOpts {
+    dialog_target: Option<(HWND, HWND)>,
+    scope_dir: Option<String>,
+    initial_query: Option<String>,
+    anchor_right: Option<i32>,
+    anchor_bottom: Option<i32>,
+}
 
 #[derive(Default)]
 struct AutoFollowState {
@@ -122,6 +138,13 @@ static GLOBAL_CORE: OnceLock<Arc<SharedCore>> = OnceLock::new();
 
 impl SharedCore {
     fn open_search_ui(&self, dialog_target: Option<(HWND, HWND)>) {
+        self.open_search_ui_with_opts(SearchOpenOpts {
+            dialog_target,
+            ..Default::default()
+        });
+    }
+
+    fn open_search_ui_with_opts(&self, opts: SearchOpenOpts) {
         let mut guard = self.search_child.lock();
         if let Some(ref mut child) = *guard {
             if let Ok(None) = child.try_wait() {
@@ -132,8 +155,12 @@ impl SharedCore {
                         let _ = AllowSetForegroundWindow(ASFW_ANY);
                     }
                     let payload = serde_json::json!({
-                        "dialogHwnd": dialog_target.map(|(d, _)| d.0 as isize),
-                        "editHwnd": dialog_target.map(|(_, e)| e.0 as isize),
+                        "dialogHwnd": opts.dialog_target.map(|(d, _)| d.0 as isize),
+                        "editHwnd": opts.dialog_target.map(|(_, e)| e.0 as isize),
+                        "scopeDir": opts.scope_dir,
+                        "initialQuery": opts.initial_query,
+                        "anchorRight": opts.anchor_right,
+                        "anchorBottom": opts.anchor_bottom,
                     })
                     .to_string();
                     if let Ok(mut stream) = TcpStream::connect_timeout(
@@ -163,12 +190,26 @@ impl SharedCore {
                 "--ipc-token",
                 &self.ipc_token,
             ]);
-            if let Some((dlg, edit)) = dialog_target {
+            if let Some((dlg, edit)) = opts.dialog_target {
                 cmd.args([
                     "--dialog-hwnd",
                     &(dlg.0 as isize).to_string(),
                     "--edit-hwnd",
                     &(edit.0 as isize).to_string(),
+                ]);
+            }
+            if let Some(ref scope) = opts.scope_dir {
+                cmd.args(["--scope-dir", scope]);
+            }
+            if let Some(ref init_q) = opts.initial_query {
+                cmd.args(["--initial-query", init_q]);
+            }
+            if let (Some(ar), Some(ab)) = (opts.anchor_right, opts.anchor_bottom) {
+                cmd.args([
+                    "--anchor-right",
+                    &ar.to_string(),
+                    "--anchor-bottom",
+                    &ab.to_string(),
                 ]);
             }
             if let Ok(child) = cmd.spawn() {
@@ -299,6 +340,7 @@ pub fn run_daemon() {
         initial_config.double_ctrl_ms,
     );
     keyboard::set_dialog_middle_click_enabled(initial_config.dialog_middle_click_menu);
+    keyboard::set_explorer_type_search_enabled(initial_config.explorer_type_to_search);
 
     let token = generate_session_token();
     let core_holder: Arc<Mutex<Option<Arc<SharedCore>>>> = Arc::new(Mutex::new(None));
@@ -394,6 +436,7 @@ pub fn run_daemon() {
             WM_DIALOG_SEARCH,
             WM_TERMINAL_QUICK_CD,
             WM_DIALOG_QUICK_MENU,
+            WM_EXPLORER_TYPE_SEARCH,
         );
         let win_hooks = install_win_event_hooks();
 
@@ -487,6 +530,7 @@ fn sync_foreground_state(fg: HWND) {
 
     if let Some(edit_hwnd) = find_file_dialog_edit(fg) {
         keyboard::set_terminal_active(false);
+        keyboard::set_explorer_active(false, HWND::default());
         keyboard::set_dialog_active(true, fg);
 
         let clip_path = actions::get_clipboard_valid_path();
@@ -601,6 +645,9 @@ fn sync_foreground_state(fg: HWND) {
 
     let is_term = core.terminal_ctrl_g.load(Ordering::Relaxed) && actions::is_terminal_window(fg);
     keyboard::set_terminal_active(is_term);
+
+    let is_native_exp = is_native_windows_explorer(fg);
+    keyboard::set_explorer_active(is_native_exp, fg);
 }
 
 unsafe extern "system" fn daemon_wnd_proc(
@@ -671,6 +718,23 @@ unsafe extern "system" fn daemon_wnd_proc(
         WM_GRACEFUL_QUIT_MSG => {
             data.tray.remove();
             PostQuitMessage(0);
+            LRESULT(0)
+        }
+        WM_EXPLORER_TYPE_SEARCH => {
+            let ch = (wparam.0 as u8) as char;
+            let exp_hwnd = HWND(lparam.0 as *mut _);
+            let scope_dir = get_active_path_for_explorer(exp_hwnd)
+                .map(|p| p.to_string_lossy().into_owned());
+            let (anchor_right, anchor_bottom) = get_visible_window_rect(exp_hwnd)
+                .map(|rc| (Some(rc.right - 16), Some(rc.bottom - 16)))
+                .unwrap_or((None, None));
+            data.core.open_search_ui_with_opts(SearchOpenOpts {
+                dialog_target: None,
+                scope_dir,
+                initial_query: Some(ch.to_string()),
+                anchor_right,
+                anchor_bottom,
+            });
             LRESULT(0)
         }
         WM_TRAY_CALLBACK => {
@@ -874,6 +938,7 @@ fn handle_ipc_command(
             next.save()?;
             keyboard::set_double_ctrl_config(next.double_ctrl_enabled, next.double_ctrl_ms);
             keyboard::set_dialog_middle_click_enabled(next.dialog_middle_click_menu);
+            keyboard::set_explorer_type_search_enabled(next.explorer_type_to_search);
             core.dock_enabled
                 .store(next.dialog_dock_enabled, Ordering::Relaxed);
             core.quick_switch_auto_follow
@@ -923,8 +988,10 @@ fn handle_ipc_command(
             query,
             limit,
             dialog_mode,
+            scope_dir,
         } => {
-            let resp = execute_unified_search(core, &query, limit, dialog_mode);
+            let resp =
+                execute_unified_search(core, &query, limit, dialog_mode, scope_dir.as_deref());
             serde_json::to_value(resp).map_err(|e| e.to_string())
         }
         IpcCommand::GetFileMeta(path) => {
@@ -1001,6 +1068,7 @@ fn handle_ipc_command(
             reveal_in_explorer,
             dialog_hwnd,
             edit_hwnd,
+            query,
         } => {
             if kind == "calc" {
                 actions::copy_text_to_clipboard(&path)?;
@@ -1021,7 +1089,8 @@ fn handle_ipc_command(
                 return Ok(serde_json::Value::Null);
             }
 
-            core.catalog.record_open(&path);
+            core.catalog
+                .record_open_with_query(query.as_deref(), &path, &kind, is_dir);
 
             if let (Some(dlg_raw), Some(edit_raw)) = (dialog_hwnd, edit_hwnd) {
                 let dlg = HWND(dlg_raw as *mut _);
@@ -1068,6 +1137,7 @@ fn execute_unified_search(
     query: &str,
     limit: usize,
     dialog_mode: bool,
+    scope_dir: Option<&str>,
 ) -> SearchResponse {
     let start = Instant::now();
     let cfg = core.config.read().clone();
@@ -1081,6 +1151,21 @@ fn execute_unified_search(
     if trimmed.is_empty() {
         let mut items = Vec::new();
         let mut seen = HashSet::new();
+
+        if let Some(dir) = scope_dir {
+            for mut item in core.catalog.search_directory(Path::new(dir), "", 12, &cfg) {
+                if seen.insert(item.path.to_lowercase()) {
+                    item.icon = core.icons.get_data_url(&item.path, item.is_dir);
+                    items.push(item);
+                }
+            }
+            return SearchResponse {
+                items,
+                elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                service_connected,
+                total_indexed,
+            };
+        }
 
         // 空查询时优先显示收藏夹 + 最近使用
         for fav in &cfg.favorites {
@@ -1101,6 +1186,8 @@ fn execute_unified_search(
                     score: 5000,
                     icon: core.icons.get_data_url(&fav.path, fav.is_dir),
                     is_favorite: true,
+                    in_scope: false,
+                    learned: false,
                 });
             }
         }
@@ -1123,8 +1210,27 @@ fn execute_unified_search(
         };
     }
 
-    let mut items: Vec<SearchResultItem> = Vec::with_capacity(max_items + 10);
+    let mut items: Vec<SearchResultItem> = Vec::with_capacity(max_items + 14);
     let mut seen: HashSet<String> = HashSet::new();
+
+    // 0. 资源管理器原地「即输即搜」：优先扫描当前目录（+2800 优先级并标 in_scope=true）
+    if let Some(dir) = scope_dir {
+        for item in core.catalog.search_directory(Path::new(dir), trimmed, 14, &cfg) {
+            if seen.insert(item.path.to_lowercase()) {
+                items.push(item);
+            }
+        }
+    }
+
+    // 0.5 关键词 → 选中项精准学习注入：曾经用该关键词打开过的目标稳居前排！
+    for item in core.catalog.learned_items_for_query(trimmed, &cfg) {
+        if dialog_mode && item.kind == "app" {
+            continue;
+        }
+        if seen.insert(item.path.to_lowercase()) {
+            items.push(item);
+        }
+    }
 
     // 1. 计算器 / 网页搜索关键字 / 直达网址路径 / 系统命令
     if !dialog_mode {
@@ -1158,29 +1264,32 @@ fn execute_unified_search(
         }
     }
 
-    // 2. 收藏夹加权匹配
+    // 2. 收藏夹加权匹配（支持全拼/首字母/子序列/1-typo）
     let q_lower = trimmed.to_lowercase();
     for fav in &cfg.favorites {
-        if fav.name.to_lowercase().contains(&q_lower)
-            || fav.path.to_lowercase().contains(&q_lower)
-        {
-            if seen.insert(fav.path.to_lowercase()) {
-                let p = Path::new(&fav.path);
-                items.push(SearchResultItem {
-                    id: format!("fav:{}", fav.path),
-                    kind: if fav.is_dir { "dir" } else { "file" }.into(),
-                    name: fav.name.clone(),
-                    subtitle: p
-                        .parent()
-                        .map(|d| d.to_string_lossy().into_owned())
-                        .unwrap_or_default(),
-                    path: fav.path.clone(),
-                    is_dir: fav.is_dir,
-                    score: 3600,
-                    icon: None,
-                    is_favorite: true,
-                });
-            }
+        let fav_name_l = fav.name.to_lowercase();
+        let fav_py = crate::apps::extract_pinyin_index(&fav.name);
+        let matched = crate::apps::match_score(&q_lower, &fav_name_l, &fav_py).is_some()
+            || fav.path.to_lowercase().contains(&q_lower);
+        if matched && seen.insert(fav.path.to_lowercase()) {
+            let p = Path::new(&fav.path);
+            let (affinity, learned) = core.catalog.query_affinity_bonus(trimmed, &fav.path);
+            items.push(SearchResultItem {
+                id: format!("fav:{}", fav.path),
+                kind: if fav.is_dir { "dir" } else { "file" }.into(),
+                name: fav.name.clone(),
+                subtitle: p
+                    .parent()
+                    .map(|d| d.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                path: fav.path.clone(),
+                is_dir: fav.is_dir,
+                score: 3600 + affinity,
+                icon: None,
+                is_favorite: true,
+                in_scope: false,
+                learned,
+            });
         }
     }
 
@@ -1195,6 +1304,7 @@ fn execute_unified_search(
                     continue;
                 }
                 let bonus = core.catalog.frecency_bonus(&hit.path);
+                let (affinity, learned) = core.catalog.query_affinity_bonus(trimmed, &hit.path);
                 let is_fav = cfg.is_favorite(&hit.path);
                 items.push(SearchResultItem {
                     id: format!("fs:{}", hit.path),
@@ -1203,9 +1313,11 @@ fn execute_unified_search(
                     subtitle: hit.parent,
                     path: hit.path,
                     is_dir: hit.is_dir,
-                    score: hit.score + bonus + if is_fav { 500 } else { 0 },
+                    score: hit.score + bonus + affinity + if is_fav { 500 } else { 0 },
                     icon: None,
                     is_favorite: is_fav,
+                    in_scope: false,
+                    learned,
                 });
             }
         }

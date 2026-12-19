@@ -7,11 +7,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, PostMessageW, SetWindowsHookExW, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT,
-    MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_MBUTTONDOWN,
-    WM_SYSKEYDOWN, WM_SYSKEYUP,
+    LLKHF_INJECTED, MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP,
+    WM_MBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 use crate::dialog::get_visible_window_rect;
+use crate::explorer::is_explorer_file_list_focused;
 
 const VK_F: u32 = b'F' as u32;
 const VK_G: u32 = b'G' as u32;
@@ -22,6 +23,7 @@ static MSG_DIALOG_QUICK_SWITCH: AtomicU32 = AtomicU32::new(0);
 static MSG_DIALOG_SEARCH: AtomicU32 = AtomicU32::new(0);
 static MSG_TERMINAL_QUICK_CD: AtomicU32 = AtomicU32::new(0);
 static MSG_DIALOG_QUICK_MENU: AtomicU32 = AtomicU32::new(0);
+static MSG_EXPLORER_TYPE_SEARCH: AtomicU32 = AtomicU32::new(0);
 
 static DOUBLE_CTRL_ENABLED: AtomicBool = AtomicBool::new(true);
 static DOUBLE_CTRL_WINDOW_MS: AtomicU64 = AtomicU64::new(380);
@@ -29,6 +31,9 @@ static DIALOG_ACTIVE: AtomicBool = AtomicBool::new(false);
 static ACTIVE_DIALOG_HWND: AtomicU64 = AtomicU64::new(0);
 static DIALOG_MIDDLE_CLICK_ENABLED: AtomicBool = AtomicBool::new(true);
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
+static EXPLORER_ACTIVE: AtomicBool = AtomicBool::new(false);
+static ACTIVE_EXPLORER_HWND: AtomicU64 = AtomicU64::new(0);
+static EXPLORER_TYPE_SEARCH_ENABLED: AtomicBool = AtomicBool::new(true);
 
 // 双击 Ctrl 状态机（完全无锁，零阻塞）
 static CTRL_DOWN: AtomicBool = AtomicBool::new(false);
@@ -78,6 +83,18 @@ pub fn set_terminal_active(active: bool) {
     TERMINAL_ACTIVE.store(active, Ordering::Relaxed);
 }
 
+pub fn set_explorer_type_search_enabled(enabled: bool) {
+    EXPLORER_TYPE_SEARCH_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+pub fn set_explorer_active(active: bool, explorer_hwnd: HWND) {
+    EXPLORER_ACTIVE.store(active, Ordering::Relaxed);
+    ACTIVE_EXPLORER_HWND.store(
+        if active { explorer_hwnd.0 as u64 } else { 0 },
+        Ordering::Relaxed,
+    );
+}
+
 pub fn install_hooks(
     daemon_hwnd: HWND,
     wm_open_search: u32,
@@ -85,6 +102,7 @@ pub fn install_hooks(
     wm_dialog_search: u32,
     wm_terminal_quick_cd: u32,
     wm_dialog_quick_menu: u32,
+    wm_explorer_type_search: u32,
 ) -> Option<InputHooksGuard> {
     TARGET_DAEMON_HWND.store(daemon_hwnd.0 as u64, Ordering::SeqCst);
     MSG_OPEN_SEARCH.store(wm_open_search, Ordering::SeqCst);
@@ -92,6 +110,7 @@ pub fn install_hooks(
     MSG_DIALOG_SEARCH.store(wm_dialog_search, Ordering::SeqCst);
     MSG_TERMINAL_QUICK_CD.store(wm_terminal_quick_cd, Ordering::SeqCst);
     MSG_DIALOG_QUICK_MENU.store(wm_dialog_quick_menu, Ordering::SeqCst);
+    MSG_EXPLORER_TYPE_SEARCH.store(wm_explorer_type_search, Ordering::SeqCst);
 
     let kb = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_ll_proc), None, 0) }
         .unwrap_or_default();
@@ -168,6 +187,46 @@ unsafe extern "system" fn kb_ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                     OTHER_KEY_DURING_CTRL.store(true, Ordering::Relaxed);
                     post_to_daemon(MSG_TERMINAL_QUICK_CD.load(Ordering::Relaxed));
                     return LRESULT(1);
+                }
+            }
+        }
+
+        // 3. 资源管理器原地「即输即搜」：仅在文件列表聚焦且无修饰键时拦截首字符（A-Z / 0-9），右下角瞬弹当前目录搜索框！
+        if msg == WM_KEYDOWN
+            && (kb.flags.0 & LLKHF_INJECTED.0) == 0
+            && EXPLORER_ACTIVE.load(Ordering::Relaxed)
+            && EXPLORER_TYPE_SEARCH_ENABLED.load(Ordering::Relaxed)
+            && ((b'A' as u32..=b'Z' as u32).contains(&vk)
+                || (b'0' as u32..=b'9' as u32).contains(&vk))
+        {
+            let ctrl = unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) } < 0;
+            let alt = unsafe { GetAsyncKeyState(VK_MENU.0 as i32) } < 0;
+            let win = unsafe { GetAsyncKeyState(VK_LWIN.0 as i32) } < 0
+                || unsafe { GetAsyncKeyState(VK_RWIN.0 as i32) } < 0;
+            if !ctrl && !alt && !win {
+                let exp_raw = ACTIVE_EXPLORER_HWND.load(Ordering::Relaxed);
+                if exp_raw != 0 {
+                    let exp_hwnd = HWND(exp_raw as *mut _);
+                    if is_explorer_file_list_focused(exp_hwnd) {
+                        let ch = if (b'A' as u32..=b'Z' as u32).contains(&vk) {
+                            ((vk as u8) + 32) as usize
+                        } else {
+                            vk as usize
+                        };
+                        let raw = TARGET_DAEMON_HWND.load(Ordering::Relaxed);
+                        let m = MSG_EXPLORER_TYPE_SEARCH.load(Ordering::Relaxed);
+                        if raw != 0 && m != 0 {
+                            unsafe {
+                                let _ = PostMessageW(
+                                    HWND(raw as *mut _),
+                                    m,
+                                    WPARAM(ch),
+                                    LPARAM(exp_hwnd.0 as isize),
+                                );
+                            }
+                            return LRESULT(1);
+                        }
+                    }
                 }
             }
         }

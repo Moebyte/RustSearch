@@ -15,6 +15,7 @@ const DEFAULT_CONFIG: AppConfig = {
   quickSwitchAutoFollow: true,
   clipboardAutoJump: true,
   dialogMiddleClickMenu: true,
+  explorerTypeToSearch: true,
   terminalCtrlG: true,
   maxResults: 24,
   excludePatterns: ["\\$recycle.bin\\", "\\windows\\winsxs\\"],
