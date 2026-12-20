@@ -69,17 +69,28 @@ fn get_window_text(hwnd: HWND) -> String {
         .into_owned()
 }
 
+#[inline]
+fn class_name_matches(hwnd: HWND, targets: &[&str]) -> bool {
+    let mut buf = [0u16; 64];
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if len <= 0 {
+        return false;
+    }
+    let slice = &buf[..len as usize];
+    targets.iter().any(|t| {
+        t.len() == slice.len() && t.bytes().zip(slice.iter()).all(|(b, &w)| b as u16 == w)
+    })
+}
+
 pub fn is_explorer_window(hwnd: HWND) -> bool {
-    let class = get_class_name(hwnd);
-    matches!(
-        class.as_str(),
-        "CabinetWClass" | "ExploreWClass" | "TTOTAL_CMD" | "dopus.lister"
+    class_name_matches(
+        hwnd,
+        &["CabinetWClass", "ExploreWClass", "TTOTAL_CMD", "dopus.lister"],
     )
 }
 
 pub fn is_native_windows_explorer(hwnd: HWND) -> bool {
-    let class = get_class_name(hwnd);
-    matches!(class.as_str(), "CabinetWClass" | "ExploreWClass")
+    class_name_matches(hwnd, &["CabinetWClass", "ExploreWClass"])
 }
 
 /// 无阻塞内核态检查：确认当前资源管理器窗口的输入焦点正位于「文件列表区域」
@@ -108,8 +119,16 @@ pub fn is_explorer_file_list_focused(top_hwnd: HWND) -> bool {
         if (gui.flags.0 & GUI_INMENUMODE.0) != 0 || !gui.hwndCaret.0.is_null() {
             return false;
         }
-        let focus_cls = get_class_name(gui.hwndFocus);
-        if focus_cls != "DirectUIHWND" && focus_cls != "SysListView32" {
+        let mut focus_buf = [0u16; 64];
+        let flen = GetClassNameW(gui.hwndFocus, &mut focus_buf);
+        if flen <= 0 {
+            return false;
+        }
+        let fslice = &focus_buf[..flen as usize];
+        let eq_ascii = |s: &str| {
+            s.len() == fslice.len() && s.bytes().zip(fslice.iter()).all(|(b, &w)| b as u16 == w)
+        };
+        if !eq_ascii("DirectUIHWND") && !eq_ascii("SysListView32") {
             return false;
         }
         // 反向排除非文件列表区域（如 Ribbon / 地址栏 / 搜索框 / 导航树）

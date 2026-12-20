@@ -126,6 +126,19 @@ impl LocalCatalog {
             rec.count = rec.count.saturating_add(1);
             rec.last_used = now;
 
+            // 全局历史记录最多保留 500 条，防止长期无界增长
+            if store.items.len() > 500 {
+                if let Some(stale_k) = store
+                    .items
+                    .iter()
+                    .filter(|(k, _)| *k != &key)
+                    .min_by_key(|(_, v)| (v.count, v.last_used))
+                    .map(|(k, _)| k.clone())
+                {
+                    store.items.remove(&stale_k);
+                }
+            }
+
             if let Some(raw_q) = query {
                 let q = normalize_learning_query(raw_q);
                 if !q.is_empty() {

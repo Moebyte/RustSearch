@@ -70,6 +70,20 @@ struct VolumeIndex {
     arena: Vec<u8>,
     entries: Vec<FileNode>,
     frn_to_idx: HashMap<u64, u32>,
+    /// 已失效的 arena 字节数（改名/覆盖旧名与已删除条目占用的空间）
+    dead_bytes: usize,
+    /// 已标记 FLAG_DELETED 但仍留在 entries/frn_to_idx 中的墓碑数
+    deleted_count: usize,
+}
+
+#[inline]
+fn arena_headroom(len: usize) -> usize {
+    (len / 32).clamp(256 * 1024, 2 * 1024 * 1024)
+}
+
+#[inline]
+fn entry_headroom(len: usize) -> usize {
+    (len / 32).clamp(4_096, 32_768)
 }
 
 /// 非 NTFS 卷 / WebDAV / U 盘 / 自定义文件夹轻量条目
@@ -771,6 +785,7 @@ impl MftEngine {
         let mut handles: HashMap<char, HANDLE> = HashMap::new();
         let mut buf = vec![0u8; 64 * 1024];
         let mut tick_count: u64 = 0;
+        let mut dirty_since_save = false;
 
         while !stop.load(Ordering::Relaxed) {
             thread::sleep(Duration::from_millis(1200));
@@ -793,7 +808,6 @@ impl MftEngine {
                     .collect()
             };
 
-            let mut any_changed = false;
             for (drive, journal_id, start_usn) in targets {
                 let handle = match handles.get(&drive) {
                     Some(&h) => h,
@@ -849,7 +863,7 @@ impl MftEngine {
                     if let Some(vol) = st.volumes.iter_mut().find(|v| v.drive == drive) {
                         vol.next_usn = next_usn;
                         for (reason, frn, parent_frn, name, is_dir) in updates {
-                            any_changed = true;
+                            dirty_since_save = true;
                             if (reason & USN_REASON_FILE_DELETE) != 0 {
                                 vol.mark_deleted(frn);
                             } else {
@@ -860,10 +874,27 @@ impl MftEngine {
                 }
             }
 
-            // 每约 10 分钟且有变更时刷新一次磁盘快照
-            if any_changed && tick_count % 500 == 0 {
-                let st = inner.read();
-                let _ = save_snapshot(&Self::snapshot_path(), &st.volumes);
+            // 每约 10 分钟且期间有过变更时整理碎片并刷新磁盘快照
+            if dirty_since_save && tick_count % 500 == 0 {
+                let needs_compact = {
+                    let st = inner.read();
+                    st.volumes.iter().any(|v| v.needs_compaction())
+                };
+                if needs_compact {
+                    let mut st = inner.write();
+                    for vol in &mut st.volumes {
+                        if vol.needs_compaction() {
+                            vol.compact();
+                        }
+                    }
+                }
+                let saved = {
+                    let st = inner.read();
+                    save_snapshot(&Self::snapshot_path(), &st.volumes).is_ok()
+                };
+                if saved {
+                    dirty_since_save = false;
+                }
             }
         }
 
@@ -1197,9 +1228,136 @@ impl VolumeIndex {
         std::str::from_utf8(&arena[start..end]).unwrap_or("")
     }
 
+    /// 渐进式扩容 arena，避免 Vec 默认 2x 翻倍瞬间多提交近百 MB 私有内存。
+    #[inline]
+    fn ensure_arena_cap(&mut self, add_len: usize) {
+        let needed = self.arena.len().saturating_add(add_len);
+        if needed > self.arena.capacity() {
+            let grow = add_len.max((self.arena.len() / 16).clamp(64 * 1024, 4 * 1024 * 1024));
+            self.arena.reserve_exact(grow);
+        }
+    }
+
+    /// 渐进式扩容 entries，避免首次文件变动触发 2x 翻倍扩容。
+    #[inline]
+    fn ensure_entry_cap(&mut self, add_count: usize) {
+        let needed = self.entries.len().saturating_add(add_count);
+        if needed > self.entries.capacity() {
+            let grow = add_count.max((self.entries.len() / 16).clamp(4_096, 65_536));
+            self.entries.reserve_exact(grow);
+        }
+    }
+
+    fn recompute_garbage_stats(&mut self) {
+        let mut live_bytes = 0usize;
+        let mut deleted = 0usize;
+        for n in &self.entries {
+            if n.is_deleted() {
+                deleted += 1;
+            } else {
+                live_bytes = live_bytes
+                    .saturating_add(n.name_len as usize)
+                    .saturating_add(n.py_len as usize);
+            }
+        }
+        self.deleted_count = deleted;
+        self.dead_bytes = self.arena.len().saturating_sub(live_bytes);
+    }
+
+    #[inline]
+    fn needs_compaction(&self) -> bool {
+        let dead_heavy = self.dead_bytes >= 2 * 1024 * 1024
+            && self.dead_bytes.saturating_mul(100) >= self.arena.len().saturating_mul(15);
+        let tomb_heavy = self.deleted_count >= 5_000
+            && self.deleted_count.saturating_mul(100) >= self.entries.len().saturating_mul(5);
+        dead_heavy || tomb_heavy
+    }
+
+    /// 压缩回收 arena 死字节与已删除墓碑，并重建紧凑 HashMap + 适度余量。
+    fn compact(&mut self) {
+        let mut live_count = 0usize;
+        let mut live_bytes = 0usize;
+        for n in &self.entries {
+            if !n.is_deleted() {
+                live_count += 1;
+                live_bytes = live_bytes
+                    .saturating_add(n.name_len as usize)
+                    .saturating_add(n.py_len as usize);
+            }
+        }
+
+        let mut new_arena = Vec::with_capacity(live_bytes.saturating_add(arena_headroom(live_bytes)));
+        let mut new_entries =
+            Vec::with_capacity(live_count.saturating_add(entry_headroom(live_count)));
+        let mut new_map = HashMap::with_capacity(live_count.saturating_add(entry_headroom(live_count)));
+
+        for n in &self.entries {
+            if n.is_deleted() {
+                continue;
+            }
+            let ns = n.name_off as usize;
+            let ne = ns.saturating_add(n.name_len as usize);
+            if ne > self.arena.len() {
+                continue;
+            }
+            let name_off = new_arena.len() as u32;
+            new_arena.extend_from_slice(&self.arena[ns..ne]);
+
+            let (py_off, py_len) = if n.py_len > 0 {
+                let ps = n.py_off as usize;
+                let pe = ps.saturating_add(n.py_len as usize);
+                if pe <= self.arena.len() {
+                    let off = new_arena.len() as u32;
+                    new_arena.extend_from_slice(&self.arena[ps..pe]);
+                    (off, n.py_len)
+                } else {
+                    (0, 0)
+                }
+            } else {
+                (0, 0)
+            };
+
+            let idx = new_entries.len() as u32;
+            new_entries.push(FileNode {
+                frn: n.frn,
+                parent_frn: n.parent_frn,
+                char_mask: n.char_mask,
+                name_off,
+                name_len: n.name_len,
+                py_off,
+                py_len,
+                flags: n.flags,
+            });
+            new_map.insert(n.frn, idx);
+        }
+
+        let before_arena = self.arena.len();
+        let before_entries = self.entries.len();
+        self.arena = new_arena;
+        self.entries = new_entries;
+        self.frn_to_idx = new_map;
+        self.dead_bytes = 0;
+        self.deleted_count = 0;
+
+        if before_arena != self.arena.len() || before_entries != self.entries.len() {
+            eprintln!(
+                "[Service] Compacted {}:\\ arena {:.1}->{:.1} MB, entries {}->{}",
+                self.drive,
+                before_arena as f64 / (1024.0 * 1024.0),
+                self.arena.len() as f64 / (1024.0 * 1024.0),
+                before_entries,
+                self.entries.len()
+            );
+        }
+    }
+
     fn alloc_str(&mut self, s: &str) -> (u32, u16) {
         let bytes = s.as_bytes();
         let len = bytes.len().min(u16::MAX as usize);
+        if self.arena.len().saturating_add(len) > u32::MAX as usize {
+            return (0, 0);
+        }
+        self.ensure_arena_cap(len);
         let off = self.arena.len() as u32;
         self.arena.extend_from_slice(&bytes[..len]);
         (off, len as u16)
@@ -1221,6 +1379,14 @@ impl VolumeIndex {
 
         if let Some(&idx) = self.frn_to_idx.get(&frn) {
             let node = &mut self.entries[idx as usize];
+            if node.is_deleted() {
+                self.deleted_count = self.deleted_count.saturating_sub(1);
+            } else {
+                self.dead_bytes = self
+                    .dead_bytes
+                    .saturating_add(node.name_len as usize)
+                    .saturating_add(node.py_len as usize);
+            }
             node.parent_frn = parent_frn;
             node.char_mask = char_mask;
             node.name_off = name_off;
@@ -1229,6 +1395,7 @@ impl VolumeIndex {
             node.py_len = py_len;
             node.flags = flags;
         } else {
+            self.ensure_entry_cap(1);
             let idx = self.entries.len() as u32;
             self.entries.push(FileNode {
                 frn,
@@ -1246,7 +1413,15 @@ impl VolumeIndex {
 
     fn mark_deleted(&mut self, frn: u64) {
         if let Some(&idx) = self.frn_to_idx.get(&frn) {
-            self.entries[idx as usize].set_deleted();
+            let node = &mut self.entries[idx as usize];
+            if !node.is_deleted() {
+                node.set_deleted();
+                self.deleted_count = self.deleted_count.saturating_add(1);
+                self.dead_bytes = self
+                    .dead_bytes
+                    .saturating_add(node.name_len as usize)
+                    .saturating_add(node.py_len as usize);
+            }
         }
     }
 
@@ -1380,14 +1555,25 @@ fn load_snapshot(path: &Path) -> std::io::Result<Vec<VolumeIndex>> {
             frn_to_idx.insert(frn, idx as u32);
         }
 
-        volumes.push(VolumeIndex {
+        let mut vol = VolumeIndex {
             drive,
             journal_id,
             next_usn,
             arena,
             entries,
             frn_to_idx,
-        });
+            dead_bytes: 0,
+            deleted_count: 0,
+        };
+        vol.recompute_garbage_stats();
+        if vol.needs_compaction() {
+            vol.compact();
+        } else {
+            // 预留适度余量，避免开机后第一次 USN 变动立刻触发 Vec 2x 扩容
+            vol.arena.reserve_exact(arena_headroom(vol.arena.len()));
+            vol.entries.reserve_exact(entry_headroom(vol.entries.len()));
+        }
+        volumes.push(vol);
     }
 
     Ok(volumes)
@@ -1481,6 +1667,8 @@ fn scan_volume_mft(drive: char) -> Result<VolumeIndex, String> {
         arena: Vec::with_capacity(8 * 1024 * 1024),
         entries: Vec::with_capacity(131_072),
         frn_to_idx: HashMap::with_capacity(131_072),
+        dead_bytes: 0,
+        deleted_count: 0,
     };
 
     let mut med = MFT_ENUM_DATA_V0 {
@@ -1532,8 +1720,8 @@ fn scan_volume_mft(drive: char) -> Result<VolumeIndex, String> {
     unsafe {
         let _ = CloseHandle(handle);
     }
-    vol.entries.shrink_to_fit();
-    vol.arena.shrink_to_fit();
+    vol.recompute_garbage_stats();
+    vol.compact();
     Ok(vol)
 }
 
@@ -1619,5 +1807,50 @@ fn parse_usn_records<F: FnMut(&USN_RECORD_V2, String)>(data: &[u8], mut on_recor
             }
         }
         offset += rec_len;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn volume_index_compact_reclaims_dead_bytes_and_tombstones() {
+        let mut vol = VolumeIndex {
+            drive: 'C',
+            journal_id: 1,
+            next_usn: 100,
+            arena: Vec::new(),
+            entries: Vec::new(),
+            frn_to_idx: HashMap::new(),
+            dead_bytes: 0,
+            deleted_count: 0,
+        };
+
+        vol.upsert(10, ROOT_FRN, "folder", true);
+        vol.upsert(11, 10, "old_name.txt", false);
+        vol.upsert(12, 10, "删除测试.docx", false);
+        assert_eq!(vol.dead_bytes, 0);
+        assert_eq!(vol.deleted_count, 0);
+
+        // 重命名/覆盖会累计 dead_bytes
+        vol.upsert(11, 10, "new.txt", false);
+        assert_eq!(vol.dead_bytes, "old_name.txt".len());
+
+        // 删除会累计 deleted_count 和 dead_bytes
+        vol.mark_deleted(12);
+        assert_eq!(vol.deleted_count, 1);
+        assert!(vol.dead_bytes > "old_name.txt".len());
+
+        // 压缩后死字节、墓碑归零，存活条目路径与索引保持正确
+        vol.compact();
+        assert_eq!(vol.dead_bytes, 0);
+        assert_eq!(vol.deleted_count, 0);
+        assert_eq!(vol.entries.len(), 2);
+        assert_eq!(vol.frn_to_idx.len(), 2);
+        assert_eq!(vol.resolve_path(11), Some(PathBuf::from("C:\\folder\\new.txt")));
+        assert_eq!(vol.resolve_path(12), None);
+        assert!(vol.arena.capacity() > vol.arena.len());
+        assert!(vol.entries.capacity() > vol.entries.len());
     }
 }
