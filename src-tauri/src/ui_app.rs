@@ -27,6 +27,7 @@ use crate::actions::{FileMetaInfo, FilePreview};
 use crate::config::AppConfig;
 use crate::ipc::{IpcClient, IpcCommand, RuntimeInfo, SearchResponse};
 use crate::service_ctrl::ServiceOverview;
+use crate::shell_menu::ShellMenuResponse;
 use crate::theme::{self, SystemTheme};
 use crate::window;
 
@@ -134,6 +135,12 @@ fn position_search_window(hwnd: HWND, anchor: SearchAnchor, width_dip: f64, heig
 
 fn dismiss_search_window(app: &tauri::AppHandle) {
     let state = app.state::<UiState>();
+    if let Some(ref ipc) = state.ipc {
+        let client = ipc.clone();
+        thread::spawn(move || {
+            let _ = client.call(IpcCommand::ReleaseShellMenu);
+        });
+    }
     let keep_secs = state.keep_alive_secs.load(Ordering::Relaxed);
 
     if keep_secs == 0 {
@@ -359,6 +366,60 @@ fn get_file_preview(state: tauri::State<'_, UiState>, path: String) -> Result<Fi
         serde_json::from_value(val).map_err(|e| e.to_string())
     } else {
         Ok(crate::actions::get_file_preview(&path))
+    }
+}
+
+#[tauri::command]
+async fn get_shell_menu(
+    state: tauri::State<'_, UiState>,
+    path: String,
+) -> Result<ShellMenuResponse, String> {
+    let maybe_ipc = state.ipc.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(ipc) = maybe_ipc else {
+            return Ok(ShellMenuResponse {
+                session_id: 0,
+                items: Vec::new(),
+            });
+        };
+        let val = ipc.call_with_timeout(IpcCommand::GetShellMenu(path), Duration::from_secs(8))?;
+        serde_json::from_value(val).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("读取右键菜单任务异常: {e}"))?
+}
+
+#[tauri::command]
+async fn invoke_shell_menu(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, UiState>,
+    session_id: u64,
+    cmd_id: u32,
+) -> Result<(), String> {
+    let maybe_ipc = state.ipc.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        if let Some(ipc) = maybe_ipc {
+            ipc.call_with_timeout(
+                IpcCommand::InvokeShellMenu { session_id, cmd_id },
+                Duration::from_secs(12),
+            )?;
+        }
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|e| format!("执行右键菜单任务异常: {e}"))?;
+    res?;
+    dismiss_search_window(&app);
+    Ok(())
+}
+
+#[tauri::command]
+fn release_shell_menu(state: tauri::State<'_, UiState>) {
+    if let Some(ref ipc) = state.ipc {
+        let client = ipc.clone();
+        thread::spawn(move || {
+            let _ = client.call(IpcCommand::ReleaseShellMenu);
+        });
     }
 }
 
@@ -726,6 +787,9 @@ pub fn run_ui(
             search_query,
             get_file_meta,
             get_file_preview,
+            get_shell_menu,
+            invoke_shell_menu,
+            release_shell_menu,
             execute_item_action,
             open_result_item,
             copy_result_path,

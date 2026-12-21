@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HANDLE, HWND};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW,
+    SetClipboardData,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::Foundation::HGLOBAL;
@@ -1012,6 +1013,15 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
 
 /// 将真实文件对象（CF_HDROP）写入系统剪贴板，用户可直接在微信/桌面/资源管理器按 Ctrl+V 粘贴该文件！
 pub fn copy_file_to_clipboard(path: &str) -> Result<(), String> {
+    set_clipboard_file_drop(path, false)
+}
+
+/// 将真实文件对象以「剪切（DROPEFFECT_MOVE）」方式写入剪贴板，粘贴后自动移动文件！
+pub fn cut_file_to_clipboard(path: &str) -> Result<(), String> {
+    set_clipboard_file_drop(path, true)
+}
+
+fn set_clipboard_file_drop(path: &str, is_cut: bool) -> Result<(), String> {
     #[repr(C)]
     struct DropFiles {
         p_files: u32,
@@ -1059,6 +1069,20 @@ pub fn copy_file_to_clipboard(path: &str) -> Result<(), String> {
             let _ = GlobalUnlock(hmem);
             let _ = SetClipboardData(CF_HDROP, HANDLE(hmem.0));
         }
+
+        // 写入 Preferred DropEffect（DROPEFFECT_MOVE = 2 剪切；DROPEFFECT_COPY|LINK = 5 复制）
+        let cf_drop_effect = RegisterClipboardFormatW(w!("Preferred DropEffect"));
+        if cf_drop_effect != 0 {
+            if let Ok(heff) = GlobalAlloc(GMEM_MOVEABLE, 4) {
+                let eptr = GlobalLock(heff) as *mut u32;
+                if !eptr.is_null() {
+                    *eptr = if is_cut { 2 } else { 5 };
+                    let _ = GlobalUnlock(heff);
+                    let _ = SetClipboardData(cf_drop_effect, HANDLE(heff.0));
+                }
+            }
+        }
+
         let _ = CloseClipboard();
     }
     Ok(())

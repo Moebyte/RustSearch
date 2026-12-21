@@ -64,6 +64,7 @@ use crate::ipc::{generate_session_token, spawn_ipc_server, IpcCommand, RuntimeIn
 use crate::keyboard;
 use crate::pipe_client;
 use crate::service_ctrl;
+use crate::shell_menu::ShellMenuManager;
 use crate::theme;
 use crate::win_tray::{
     NativeTray, CMD_CHECK_UPDATE, CMD_INSTALL_SERVICE, CMD_OPEN_ABOUT, CMD_OPEN_SEARCH,
@@ -126,6 +127,7 @@ struct SharedCore {
     config: RwLock<AppConfig>,
     catalog: LocalCatalog,
     icons: IconCache,
+    shell_menu: ShellMenuManager,
     daemon_hwnd: AtomicU64,
     shutting_down: AtomicBool,
     search_child: Mutex<Option<Child>>,
@@ -400,6 +402,7 @@ pub fn run_daemon() {
         config: RwLock::new(initial_config),
         catalog: LocalCatalog::new(),
         icons: IconCache::new(),
+        shell_menu: ShellMenuManager::new(),
         daemon_hwnd: AtomicU64::new(0),
         shutting_down: AtomicBool::new(false),
         search_child: Mutex::new(None),
@@ -1060,6 +1063,18 @@ fn handle_ipc_command(
             let preview = actions::get_file_preview(&path);
             serde_json::to_value(preview).map_err(|e| e.to_string())
         }
+        IpcCommand::GetShellMenu(path) => {
+            let resp = core.shell_menu.load_menu(path)?;
+            serde_json::to_value(resp).map_err(|e| e.to_string())
+        }
+        IpcCommand::InvokeShellMenu { session_id, cmd_id } => {
+            core.shell_menu.invoke_command(session_id, cmd_id)?;
+            Ok(serde_json::Value::Null)
+        }
+        IpcCommand::ReleaseShellMenu => {
+            core.shell_menu.release();
+            Ok(serde_json::Value::Null)
+        }
         IpcCommand::RegisterSearchWake(port) => {
             core.search_wake_port.store(port, Ordering::SeqCst);
             // 若首次冷启动期间用户继续连敲了字母，立刻补发完整查询串！
@@ -1130,6 +1145,9 @@ fn handle_ipc_command(
                 }
                 "copy_file" => {
                     actions::copy_file_to_clipboard(&path)?;
+                }
+                "cut_file" => {
+                    actions::cut_file_to_clipboard(&path)?;
                 }
                 "properties" => {
                     actions::open_file_properties(&path)?;

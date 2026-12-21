@@ -58,6 +58,12 @@ pub enum IpcCommand {
     CopyText(String),
     GetFileMeta(String),
     GetFilePreview(String),
+    GetShellMenu(String),
+    InvokeShellMenu {
+        session_id: u64,
+        cmd_id: u32,
+    },
+    ReleaseShellMenu,
     RegisterSearchWake(u16),
     ExecuteAction {
         action: String, // "open" | "run_as_admin" | "reveal" | "open_terminal" | "open_vscode" | "copy_path" | "copy_name" | "copy_file" | "properties" | "toggle_favorite" | "recycle"

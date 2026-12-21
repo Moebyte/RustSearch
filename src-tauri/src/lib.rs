@@ -10,6 +10,7 @@ mod ipc;
 mod keyboard;
 mod pipe_client;
 mod service_ctrl;
+mod shell_menu;
 mod theme;
 mod ui_app;
 mod win_tray;

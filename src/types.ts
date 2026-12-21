@@ -135,3 +135,17 @@ export interface FilePreview {
   truncated: boolean;
   dirEntries: DirPreviewEntry[];
 }
+
+export interface ShellMenuItem {
+  cmdId: number;
+  label: string;
+  pinyin: string;
+  icon: string | null;
+  hasSubmenu: boolean;
+  children: ShellMenuItem[];
+}
+
+export interface ShellMenuResponse {
+  sessionId: number;
+  items: ShellMenuItem[];
+}
