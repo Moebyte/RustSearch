@@ -12,7 +12,10 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use tauri::{Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
+use tauri::{
+    Emitter, LogicalSize, Manager, PhysicalPosition, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder, WindowEvent,
+};
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
@@ -20,7 +23,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, GetCursorPos, SetForegroundWindow, SetWindowPos, ASFW_ANY,
-    HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
 };
 
 use crate::actions::{FileMetaInfo, FilePreview};
@@ -117,19 +120,53 @@ fn compute_anchor(
     }
 }
 
-fn position_search_window(hwnd: HWND, anchor: SearchAnchor, width_dip: f64, height_dip: f64, show: bool) {
-    let w_px = (width_dip.clamp(520.0, 1060.0) * anchor.scale).round() as i32;
-    let h_px = (height_dip.clamp(56.0, 520.0) * anchor.scale).round() as i32;
+fn position_search_window(
+    win: &WebviewWindow,
+    anchor: SearchAnchor,
+    width_dip: f64,
+    height_dip: f64,
+    show: bool,
+) {
+    let w_dip = width_dip.clamp(520.0, 1060.0);
+    let h_dip = height_dip.clamp(56.0, 520.0);
+
+    // 1. 先粗定位到目标显示器，确保跨不同 DPI 显示器时拿到目标屏真实缩放因子
+    let est_scale = win.scale_factor().unwrap_or(anchor.scale).max(0.5);
+    let est_w = (w_dip * est_scale).round() as i32;
+    let est_h = (h_dip * est_scale).round() as i32;
+    let est_x = if let Some(ar) = anchor.anchor_right {
+        (ar - est_w).clamp(
+            anchor.work_left + 12,
+            (anchor.work_right - est_w - 12).max(anchor.work_left + 12),
+        )
+    } else {
+        anchor.work_left + ((anchor.work_right - anchor.work_left) - est_w) / 2
+    };
+    let max_bottom = anchor.work_bottom - 12;
+    let est_y = (anchor.anchor_bottom.min(max_bottom) - est_h).max(anchor.work_top + 12);
+    let _ = win.set_position(PhysicalPosition::new(est_x, est_y));
+
+    // 2. 通过 Tauri 原生 set_size(LogicalSize) 调整尺寸，强制同步 Wry/WebView2 视口铺满整个窗口（修复笔记本高 DPI 下半截留空）
+    let _ = win.set_size(LogicalSize::new(w_dip, h_dip));
+
+    // 3. 按实际外框物理尺寸精确锚定底边，避免向上展开时底部抖动
+    let (w_px, h_px) = win
+        .outer_size()
+        .map(|s| (s.width as i32, s.height as i32))
+        .unwrap_or((est_w, est_h));
     let x = if let Some(ar) = anchor.anchor_right {
-        (ar - w_px).clamp(anchor.work_left + 12, (anchor.work_right - w_px - 12).max(anchor.work_left + 12))
+        (ar - w_px).clamp(
+            anchor.work_left + 12,
+            (anchor.work_right - w_px - 12).max(anchor.work_left + 12),
+        )
     } else {
         anchor.work_left + ((anchor.work_right - anchor.work_left) - w_px) / 2
     };
-    let max_bottom = anchor.work_bottom - 12;
     let y = (anchor.anchor_bottom.min(max_bottom) - h_px).max(anchor.work_top + 12);
-    let flags = if show { SWP_SHOWWINDOW } else { SWP_NOACTIVATE };
-    unsafe {
-        let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w_px, h_px, flags);
+    let _ = win.set_position(PhysicalPosition::new(x, y));
+
+    if show {
+        let _ = win.show();
     }
 }
 
@@ -205,7 +242,7 @@ fn wake_search_window(app: &tauri::AppHandle, win: &WebviewWindow, wp: WakePaylo
         let hwnd = HWND(raw.0 as *mut _);
         if let Some(anchor) = compute_anchor(hwnd, wp.anchor_right, wp.anchor_bottom) {
             *state.search_anchor.lock() = Some(anchor);
-            position_search_window(hwnd, anchor, DEFAULT_BAR_WIDTH_DIP, INITIAL_HEIGHT_DIP, true);
+            position_search_window(win, anchor, DEFAULT_BAR_WIDTH_DIP, INITIAL_HEIGHT_DIP, true);
         }
         let _ = win.show();
         unsafe {
@@ -570,11 +607,8 @@ fn set_search_window_size(
     let Some(win) = app.get_webview_window("search") else {
         return;
     };
-    let Ok(raw) = win.hwnd() else {
-        return;
-    };
     let w = width_dip.unwrap_or(DEFAULT_BAR_WIDTH_DIP);
-    position_search_window(HWND(raw.0 as *mut _), anchor, w, height_dip, false);
+    position_search_window(&win, anchor, w, height_dip, false);
 }
 
 #[derive(Default, Deserialize)]
@@ -665,7 +699,7 @@ pub fn run_ui(
                     if let Some(anchor) = compute_anchor(hwnd, anchor_right, anchor_bottom) {
                         *app.state::<UiState>().search_anchor.lock() = Some(anchor);
                         position_search_window(
-                            hwnd,
+                            &win,
                             anchor,
                             DEFAULT_BAR_WIDTH_DIP,
                             INITIAL_HEIGHT_DIP,

@@ -1500,9 +1500,11 @@ export const SearchView: React.FC<Props> = ({
         </>
       )}
 
-      {/* 底部锚定的极简搜索栏（动作模式下自动切换为「动作 | 筛选动作...」栏） */}
+      {/* 底部锚定的极简搜索栏（收起态 flex-1 填满视口绝对垂直居中；动作模式下切换为「动作 | 筛选动作...」栏） */}
       <div
-        className={`h-[56px] shrink-0 flex items-center gap-2.5 px-4 ${
+        className={`${
+          showPanel ? "h-[56px] shrink-0" : "flex-1 min-h-0"
+        } flex items-center gap-2.5 px-4 ${
           showPanel
             ? dark
               ? "border-t border-white/10 bg-white/[0.03]"

@@ -91,7 +91,7 @@ export const AboutPage: React.FC<Props> = ({
     }
   }, [autoCheckOnMount]);
 
-  const currentVersion = runtime?.version || "0.4.0";
+  const currentVersion = runtime?.version || "0.4.1";
   const repoSlug = (config.updateRepo || "Moebyte/RustSearch").trim();
 
   const openUrl = (url: string) => {
