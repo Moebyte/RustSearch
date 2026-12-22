@@ -49,7 +49,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::actions;
 use crate::apps::{try_eval_calc, LocalCatalog, SearchResultItem};
-use crate::config::AppConfig;
+use crate::config::{AppConfig, KEEP_ALIVE_ALWAYS};
 use crate::dialog::{
     find_file_dialog_edit, get_visible_window_rect, switch_file_dialog_dir,
     switch_file_dialog_to_file,
@@ -80,6 +80,7 @@ const WM_DIALOG_QUICK_MENU: u32 = WM_APP + 25;
 const WM_AUTO_FOLLOW_SWITCH: u32 = WM_APP + 26;
 const WM_GRACEFUL_QUIT_MSG: u32 = WM_APP + 27;
 const WM_EXPLORER_TYPE_SEARCH: u32 = WM_APP + 28;
+const WM_PRELOAD_SEARCH: u32 = WM_APP + 29;
 
 #[derive(Default)]
 struct SearchOpenOpts {
@@ -131,8 +132,11 @@ struct SharedCore {
     daemon_hwnd: AtomicU64,
     shutting_down: AtomicBool,
     search_child: Mutex<Option<Child>>,
+    search_spawned_at: Mutex<Option<Instant>>,
+    search_is_preloading: AtomicBool,
     search_wake_port: AtomicU16,
     pending_cold_opts: Mutex<Option<SearchOpenOpts>>,
+    pending_cold_show: AtomicBool,
     settings_child: Mutex<Option<Child>>,
     ipc_port: u16,
     ipc_token: String,
@@ -182,27 +186,38 @@ impl SharedCore {
                         let _ = stream.flush();
                         return;
                     }
-                } else if opts.initial_query.is_some() {
-                    // 搜索窗正在首次冷启动（约 200ms）：不杀正在启动的子进程，而是把连敲的字母拼入待发缓冲，
-                    // 等搜索窗就绪注册 wake_port 时瞬间补发完整已敲字符串！
-                    let mut pend = self.pending_cold_opts.lock();
-                    if let Some(ref mut prev) = *pend {
-                        if let Some(ref ch) = opts.initial_query {
-                            let s = prev.initial_query.get_or_insert_with(String::new);
-                            if s.len() < 32 {
-                                s.push_str(ch);
+                } else {
+                    // 搜索窗正在首次冷启动或后台静默预热（<5秒）：绝不粗暴杀掉启动中的子进程！
+                    let recently_spawned = self
+                        .search_spawned_at
+                        .lock()
+                        .map(|t| t.elapsed() < Duration::from_secs(5))
+                        .unwrap_or(false);
+                    if recently_spawned {
+                        let mut pend = self.pending_cold_opts.lock();
+                        if let Some(ref mut prev) = *pend {
+                            if let Some(ref ch) = opts.initial_query {
+                                let s = prev.initial_query.get_or_insert_with(String::new);
+                                if s.len() < 32 {
+                                    s.push_str(ch);
+                                }
+                            } else {
+                                *prev = opts;
                             }
+                        } else {
+                            *pend = Some(opts);
                         }
-                    } else {
-                        *pend = Some(opts);
+                        self.pending_cold_show.store(true, Ordering::SeqCst);
+                        return;
                     }
-                    return;
                 }
                 let _ = child.kill();
             }
         }
         *guard = None;
         self.search_wake_port.store(0, Ordering::SeqCst);
+        self.search_is_preloading.store(false, Ordering::SeqCst);
+        self.pending_cold_show.store(false, Ordering::SeqCst);
 
         if let Ok(exe) = std::env::current_exe() {
             unsafe {
@@ -240,11 +255,50 @@ impl SharedCore {
             }
             if let Ok(child) = cmd.spawn() {
                 *guard = Some(child);
+                *self.search_spawned_at.lock() = Some(Instant::now());
                 if opts.initial_query.is_some() {
                     *self.pending_cold_opts.lock() = Some(opts);
                 } else {
                     *self.pending_cold_opts.lock() = None;
                 }
+            }
+        }
+    }
+
+    /// 常驻瞬开模式下，后台静默预热隐藏态搜索窗（不显示、不抢焦点），让开机首次双击 Ctrl 也 <16ms 随按随弹。
+    fn preload_search_ui(&self) {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        if self.config.read().search_keep_alive_secs < KEEP_ALIVE_ALWAYS {
+            return;
+        }
+        let mut guard = self.search_child.lock();
+        if let Some(ref mut child) = *guard {
+            if let Ok(None) = child.try_wait() {
+                return;
+            }
+        }
+        *guard = None;
+        self.search_wake_port.store(0, Ordering::SeqCst);
+        self.search_is_preloading.store(true, Ordering::SeqCst);
+        self.pending_cold_show.store(false, Ordering::SeqCst);
+
+        if let Ok(exe) = std::env::current_exe() {
+            let mut cmd = Command::new(exe);
+            cmd.args([
+                "--search",
+                "--preload",
+                "--ipc-port",
+                &self.ipc_port.to_string(),
+                "--ipc-token",
+                &self.ipc_token,
+            ]);
+            if let Ok(child) = cmd.spawn() {
+                *guard = Some(child);
+                *self.search_spawned_at.lock() = Some(Instant::now());
+            } else {
+                self.search_is_preloading.store(false, Ordering::SeqCst);
             }
         }
     }
@@ -406,8 +460,11 @@ pub fn run_daemon() {
         daemon_hwnd: AtomicU64::new(0),
         shutting_down: AtomicBool::new(false),
         search_child: Mutex::new(None),
+        search_spawned_at: Mutex::new(None),
+        search_is_preloading: AtomicBool::new(false),
         search_wake_port: AtomicU16::new(0),
         pending_cold_opts: Mutex::new(None),
+        pending_cold_show: AtomicBool::new(false),
         settings_child: Mutex::new(None),
         ipc_port,
         ipc_token: token,
@@ -486,6 +543,20 @@ pub fn run_daemon() {
             thread::sleep(Duration::from_millis(500));
             let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
         });
+
+        // 若启用了「常驻瞬开」模式，启动 2 秒后后台静默预热隐藏搜索窗，实现随按随弹
+        if core.config.read().search_keep_alive_secs >= KEEP_ALIVE_ALWAYS {
+            let dhwnd_raw = daemon_hwnd.0 as u64;
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(2000));
+                let _ = PostMessageW(
+                    HWND(dhwnd_raw as *mut _),
+                    WM_PRELOAD_SEARCH,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            });
+        }
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
@@ -777,6 +848,10 @@ unsafe extern "system" fn daemon_wnd_proc(
             PostQuitMessage(0);
             LRESULT(0)
         }
+        WM_PRELOAD_SEARCH => {
+            data.core.preload_search_ui();
+            LRESULT(0)
+        }
         WM_EXPLORER_TYPE_SEARCH => {
             let ch = (wparam.0 as u8) as char;
             let exp_hwnd = HWND(lparam.0 as *mut _);
@@ -1009,8 +1084,30 @@ fn handle_ipc_command(
                 .store(next.terminal_ctrl_g, Ordering::Relaxed);
             let watch_dirs = next.extra_watch_dirs.clone();
             let theme_pref = next.theme.clone();
+            let want_preload = next.search_keep_alive_secs >= KEEP_ALIVE_ALWAYS;
+            let want_release_now = next.search_keep_alive_secs == 0;
             *core.config.write() = next.clone();
             dock_bar::refresh_theme(&theme_pref);
+            if want_release_now {
+                if let Some(mut child) = core.search_child.lock().take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                core.search_wake_port.store(0, Ordering::SeqCst);
+                core.search_is_preloading.store(false, Ordering::SeqCst);
+            } else if want_preload {
+                let raw = core.daemon_hwnd.load(Ordering::SeqCst);
+                if raw != 0 {
+                    unsafe {
+                        let _ = PostMessageW(
+                            HWND(raw as *mut _),
+                            WM_PRELOAD_SEARCH,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            }
             thread::spawn(move || {
                 let _ = pipe_client::set_watch_dirs(watch_dirs);
             });
@@ -1077,34 +1174,35 @@ fn handle_ipc_command(
         }
         IpcCommand::RegisterSearchWake(port) => {
             core.search_wake_port.store(port, Ordering::SeqCst);
-            // 若首次冷启动期间用户继续连敲了字母，立刻补发完整查询串！
-            if let Some(pend) = core.pending_cold_opts.lock().take() {
-                if pend
-                    .initial_query
-                    .as_ref()
-                    .map(|q| q.len() > 1)
-                    .unwrap_or(false)
-                {
-                    let payload = serde_json::json!({
-                        "dialogHwnd": pend.dialog_target.map(|(d, _)| d.0 as isize),
-                        "editHwnd": pend.dialog_target.map(|(_, e)| e.0 as isize),
-                        "scopeDir": pend.scope_dir,
-                        "initialQuery": pend.initial_query,
-                        "anchorRight": pend.anchor_right,
-                        "anchorBottom": pend.anchor_bottom,
-                    })
-                    .to_string();
-                    thread::spawn(move || {
-                        thread::sleep(Duration::from_millis(40));
-                        if let Ok(mut stream) = TcpStream::connect_timeout(
-                            &([127, 0, 0, 1], port).into(),
-                            Duration::from_millis(200),
-                        ) {
-                            let _ = stream.write_all(format!("{payload}\n").as_bytes());
-                            let _ = stream.flush();
-                        }
-                    });
-                }
+            let was_preloading = core.search_is_preloading.swap(false, Ordering::SeqCst);
+            let need_show = core.pending_cold_show.swap(false, Ordering::SeqCst);
+            let pend = core.pending_cold_opts.lock().take();
+            let has_extra_query = pend
+                .as_ref()
+                .and_then(|p| p.initial_query.as_ref())
+                .map(|q| q.len() > 1)
+                .unwrap_or(false);
+            if (was_preloading && need_show) || has_extra_query {
+                let opts = pend.unwrap_or_default();
+                let payload = serde_json::json!({
+                    "dialogHwnd": opts.dialog_target.map(|(d, _)| d.0 as isize),
+                    "editHwnd": opts.dialog_target.map(|(_, e)| e.0 as isize),
+                    "scopeDir": opts.scope_dir,
+                    "initialQuery": opts.initial_query,
+                    "anchorRight": opts.anchor_right,
+                    "anchorBottom": opts.anchor_bottom,
+                })
+                .to_string();
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(30));
+                    if let Ok(mut stream) = TcpStream::connect_timeout(
+                        &([127, 0, 0, 1], port).into(),
+                        Duration::from_millis(200),
+                    ) {
+                        let _ = stream.write_all(format!("{payload}\n").as_bytes());
+                        let _ = stream.flush();
+                    }
+                });
             }
             Ok(serde_json::Value::Null)
         }

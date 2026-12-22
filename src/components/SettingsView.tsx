@@ -286,7 +286,7 @@ export const SettingsView: React.FC<Props> = ({
           <div className="min-w-0">
             <RustSearchWordmark className="text-base block leading-tight" />
             <span className={`text-[11px] ${dark ? "text-zinc-400" : "text-zinc-500"}`}>
-              v{runtime?.version || "0.4.1"}
+              v{runtime?.version || "0.4.2"}
             </span>
           </div>
         </div>
@@ -410,27 +410,32 @@ export const SettingsView: React.FC<Props> = ({
                     </div>
                     <div className={`text-xs mt-0.5 ${dark ? "text-zinc-400" : "text-zinc-500"}`}>
                       {zh
-                        ? "休眠保活期内再次双击 Ctrl <16ms 瞬开；超时后自动退出释放 100% WebView2 内存"
-                        : "Keep warm briefly for <16ms instant reopen, then exit to 0 MB WebView2"}
+                        ? "「常驻瞬开」支持后台静默预热、全天 <16ms 随按随弹；限时休眠则在超时后释放全部 WebView2 内存"
+                        : "Always Warm preloads silently for <16ms instant popup all day; timed modes exit to 0 MB WebView2"}
                     </div>
                   </div>
                   <div className={`flex p-1 rounded-xl shrink-0 ${dark ? "bg-black/30" : "bg-black/5"}`}>
                     {[
                       { secs: 0, label: zh ? "立即释放" : "0s" },
                       { secs: 180, label: zh ? "3分钟" : "3m" },
-                      { secs: 300, label: zh ? "5分钟" : "5m" },
+                      { secs: 600, label: zh ? "10分钟" : "10m" },
+                      { secs: 86400, label: zh ? "常驻瞬开" : "Always" },
                     ].map((opt) => (
                       <button
                         key={opt.secs}
                         type="button"
                         onClick={() => updateConfig({ searchKeepAliveSecs: opt.secs })}
                         style={
-                          config.searchKeepAliveSecs === opt.secs
+                          (opt.secs === 86400
+                            ? config.searchKeepAliveSecs >= 86400
+                            : config.searchKeepAliveSecs === opt.secs)
                             ? { backgroundColor: accentColor }
                             : undefined
                         }
                         className={`px-2.5 py-1 rounded-lg text-xs font-medium cursor-pointer transition ${
-                          config.searchKeepAliveSecs === opt.secs
+                          (opt.secs === 86400
+                            ? config.searchKeepAliveSecs >= 86400
+                            : config.searchKeepAliveSecs === opt.secs)
                             ? "text-white shadow-2xs"
                             : dark
                             ? "text-zinc-300 hover:text-white"

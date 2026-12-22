@@ -2,6 +2,9 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
+/// 搜索窗「常驻瞬开」哨兵值（>= 该值时隐藏休眠但不自动退出子进程，随时 <16ms 随按随弹）
+pub const KEEP_ALIVE_ALWAYS: u32 = 86_400;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WebSearchRule {
@@ -163,7 +166,9 @@ impl AppConfig {
             self.theme = "system".to_string();
         }
         self.double_ctrl_ms = self.double_ctrl_ms.clamp(180, 700);
-        self.search_keep_alive_secs = self.search_keep_alive_secs.min(1800);
+        if self.search_keep_alive_secs > 1800 {
+            self.search_keep_alive_secs = KEEP_ALIVE_ALWAYS;
+        }
         self.clipboard_auto_jump_secs = self.clipboard_auto_jump_secs.min(3600);
         self.max_results = self.max_results.clamp(8, 60);
         if self.web_searches.is_empty() {

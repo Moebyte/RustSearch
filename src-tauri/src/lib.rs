@@ -30,6 +30,7 @@ pub fn run() {
         let initial_query = find_arg(&args, "--initial-query");
         let anchor_right = find_arg(&args, "--anchor-right").and_then(|v| v.parse::<i32>().ok());
         let anchor_bottom = find_arg(&args, "--anchor-bottom").and_then(|v| v.parse::<i32>().ok());
+        let preload = args.iter().any(|a| a == "--preload");
         ui_app::run_ui(
             "search",
             port,
@@ -42,6 +43,7 @@ pub fn run() {
             anchor_bottom,
             None,
             false,
+            preload,
         );
         return;
     }
@@ -65,6 +67,7 @@ pub fn run() {
             None,
             tab,
             auto_check,
+            false,
         );
         return;
     }

@@ -20,14 +20,19 @@ use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
+use windows::Win32::System::Threading::{
+    AttachThreadInput, GetCurrentProcess, GetCurrentThreadId, SetProcessWorkingSetSize,
+};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::SetActiveWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, GetCursorPos, SetForegroundWindow, SetWindowPos, ASFW_ANY,
-    HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    AllowSetForegroundWindow, BringWindowToTop, GetCursorPos, GetForegroundWindow,
+    GetWindowThreadProcessId, IsChild, SetForegroundWindow, SetWindowPos, ASFW_ANY, HWND_NOTOPMOST,
+    HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
 };
 
 use crate::actions::{FileMetaInfo, FilePreview};
-use crate::config::AppConfig;
+use crate::config::{AppConfig, KEEP_ALIVE_ALWAYS};
 use crate::ipc::{IpcClient, IpcCommand, RuntimeInfo, SearchResponse};
 use crate::service_ctrl::ServiceOverview;
 use crate::shell_menu::ShellMenuResponse;
@@ -66,10 +71,79 @@ struct UiState {
     context: Mutex<LaunchContext>,
     search_anchor: Mutex<Option<SearchAnchor>>,
     keep_alive_secs: AtomicU32,
+    last_dark: AtomicBool,
     wake_gen: Arc<AtomicU64>,
     last_shown_at: Mutex<Instant>,
     had_focus: Arc<AtomicBool>,
     is_hidden: Arc<AtomicBool>,
+}
+
+/// 可靠抢占 Windows 前台焦点：穿透 Windows 200s ForegroundLockTimeout 限制，
+/// 彻底解决长时间未使用后冷启动/热唤醒搜索框被系统拒焦导致立刻失焦闪退的问题。
+unsafe fn force_foreground_window(hwnd: HWND) -> bool {
+    if GetForegroundWindow() == hwnd {
+        return true;
+    }
+    if SetForegroundWindow(hwnd).as_bool() && GetForegroundWindow() == hwnd {
+        return true;
+    }
+    let fg = GetForegroundWindow();
+    let cur_tid = GetCurrentThreadId();
+    let fg_tid = if !fg.0.is_null() {
+        GetWindowThreadProcessId(fg, None)
+    } else {
+        0
+    };
+    let attached =
+        fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+    let _ = BringWindowToTop(hwnd);
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+    let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+    let _ = SetForegroundWindow(hwnd);
+    let _ = SetActiveWindow(hwnd);
+    if attached {
+        let _ = AttachThreadInput(cur_tid, fg_tid, false);
+    }
+    GetForegroundWindow() == hwnd
+}
+
+fn schedule_focus_verify(app: &tauri::AppHandle, gen: u64) {
+    let ah = app.clone();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(90));
+        let ah_main = ah.clone();
+        let _ = ah.run_on_main_thread(move || {
+            let st = ah_main.state::<UiState>();
+            if st.is_hidden.load(Ordering::SeqCst) || st.wake_gen.load(Ordering::SeqCst) != gen {
+                return;
+            }
+            if let Some(w) = ah_main.get_webview_window("search") {
+                if let Ok(raw) = w.hwnd() {
+                    let hwnd = HWND(raw.0 as *mut _);
+                    let fg = unsafe { GetForegroundWindow() };
+                    let already_ours =
+                        fg == hwnd || (!fg.0.is_null() && unsafe { IsChild(hwnd, fg).as_bool() });
+                    if !already_ours {
+                        if unsafe { force_foreground_window(hwnd) } {
+                            st.had_focus.store(true, Ordering::Relaxed);
+                        }
+                        let _ = w.set_focus();
+                    } else {
+                        st.had_focus.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+        });
+    });
+}
+
+fn trim_working_set_async() {
+    thread::spawn(|| {
+        thread::sleep(Duration::from_millis(160));
+        unsafe {
+            let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+        }
+    });
 }
 
 fn resolve_is_dark(cfg: &AppConfig, sys: &SystemTheme) -> bool {
@@ -193,6 +267,15 @@ fn dismiss_search_window(app: &tauri::AppHandle) {
         let _ = win.hide();
     }
 
+    // 隐藏时主动收缩进程工作集，让休眠/常驻瞬开态的内存占用降到最低
+    trim_working_set_async();
+
+    // 常驻瞬开模式（>= KEEP_ALIVE_ALWAYS）：永不自动退出，随时随按 <16ms 瞬弹
+    if keep_secs >= KEEP_ALIVE_ALWAYS {
+        state.wake_gen.fetch_add(1, Ordering::SeqCst);
+        return;
+    }
+
     // 启动智能休眠倒计时：若 keep_secs 内未再次唤醒，自动退出子进程释放 100% WebView2 内存！
     let gen = state.wake_gen.fetch_add(1, Ordering::SeqCst) + 1;
     let wake_gen_ref = Arc::clone(&state.wake_gen);
@@ -210,7 +293,7 @@ fn dismiss_search_window(app: &tauri::AppHandle) {
 fn wake_search_window(app: &tauri::AppHandle, win: &WebviewWindow, wp: WakePayload) {
     let state = app.state::<UiState>();
 
-    // 拉取最新配置以同步深浅色主题和休眠时长
+    // 拉取最新配置以同步深浅色主题和休眠时长（仅在主题实际变化时重刷 DWM，消除热唤醒闪烁）
     if let Some(ref ipc) = state.ipc {
         if let Ok(val) = ipc.call(IpcCommand::GetConfig) {
             if let Ok(cfg) = serde_json::from_value::<AppConfig>(val) {
@@ -218,7 +301,9 @@ fn wake_search_window(app: &tauri::AppHandle, win: &WebviewWindow, wp: WakePaylo
                     .keep_alive_secs
                     .store(cfg.search_keep_alive_secs, Ordering::Relaxed);
                 let dark = resolve_is_dark(&cfg, &theme::get_system_theme());
-                window::apply_win11_window_style(win, dark, true);
+                if state.last_dark.swap(dark, Ordering::Relaxed) != dark {
+                    window::apply_win11_window_style(win, dark, true);
+                }
             }
         }
     }
@@ -233,7 +318,7 @@ fn wake_search_window(app: &tauri::AppHandle, win: &WebviewWindow, wp: WakePaylo
         ctx.clone()
     };
 
-    state.wake_gen.fetch_add(1, Ordering::SeqCst);
+    let gen = state.wake_gen.fetch_add(1, Ordering::SeqCst) + 1;
     state.is_hidden.store(false, Ordering::SeqCst);
     state.had_focus.store(false, Ordering::Relaxed);
     *state.last_shown_at.lock() = Instant::now();
@@ -245,10 +330,14 @@ fn wake_search_window(app: &tauri::AppHandle, win: &WebviewWindow, wp: WakePaylo
             position_search_window(win, anchor, DEFAULT_BAR_WIDTH_DIP, INITIAL_HEIGHT_DIP, true);
         }
         let _ = win.show();
-        unsafe {
-            let _ = SetForegroundWindow(hwnd);
-        }
+        let focused = unsafe { force_foreground_window(hwnd) };
         let _ = win.set_focus();
+        *state.last_shown_at.lock() = Instant::now();
+        if focused {
+            state.had_focus.store(true, Ordering::Relaxed);
+        } else {
+            schedule_focus_verify(app, gen);
+        }
     }
 
     let _ = app.emit("rustsearch://wake", next_ctx);
@@ -635,6 +724,7 @@ pub fn run_ui(
     anchor_bottom: Option<i32>,
     initial_tab: Option<String>,
     auto_check_update: bool,
+    preload: bool,
 ) {
     let ipc = if port != 0 && !token.is_empty() {
         Some(IpcClient::new(port, token))
@@ -670,10 +760,11 @@ pub fn run_ui(
             context: Mutex::new(context),
             search_anchor: Mutex::new(None),
             keep_alive_secs: AtomicU32::new(keep_alive_secs),
+            last_dark: AtomicBool::new(initial_dark),
             wake_gen: Arc::new(AtomicU64::new(0)),
             last_shown_at: Mutex::new(Instant::now()),
             had_focus: Arc::new(AtomicBool::new(false)),
-            is_hidden: Arc::new(AtomicBool::new(false)),
+            is_hidden: Arc::new(AtomicBool::new(is_search && preload)),
         })
         .setup(move |app| {
             if is_search {
@@ -694,26 +785,89 @@ pub fn run_ui(
 
                 window::apply_win11_window_style(&win, initial_dark, true);
 
-                if let Ok(raw) = win.hwnd() {
-                    let hwnd = HWND(raw.0 as *mut _);
-                    if let Some(anchor) = compute_anchor(hwnd, anchor_right, anchor_bottom) {
-                        *app.state::<UiState>().search_anchor.lock() = Some(anchor);
-                        position_search_window(
-                            &win,
-                            anchor,
-                            DEFAULT_BAR_WIDTH_DIP,
-                            INITIAL_HEIGHT_DIP,
-                            true,
-                        );
+                // 先绑定窗口事件再 show/置前，确保绝不漏掉首次 Focused(true) 事件，
+                // 并忽略内部 WebView2 子窗口切换导致的伪 Focused(false) 抖动！
+                let app_handle_ev = app.handle().clone();
+                let win_for_ev = win.clone();
+                win.on_window_event(move |event| {
+                    let st = app_handle_ev.state::<UiState>();
+                    match event {
+                        WindowEvent::Focused(true) => {
+                            st.had_focus.store(true, Ordering::Relaxed);
+                        }
+                        WindowEvent::Focused(false) => {
+                            if st.is_hidden.load(Ordering::SeqCst) {
+                                return;
+                            }
+                            if let Ok(raw) = win_for_ev.hwnd() {
+                                let self_hwnd = HWND(raw.0 as *mut _);
+                                unsafe {
+                                    let fg = GetForegroundWindow();
+                                    if fg == self_hwnd
+                                        || (!fg.0.is_null() && IsChild(self_hwnd, fg).as_bool())
+                                    {
+                                        return;
+                                    }
+                                }
+                            }
+                            let elapsed = st.last_shown_at.lock().elapsed();
+                            let had_focus = st.had_focus.load(Ordering::Relaxed);
+                            if (had_focus && elapsed >= Duration::from_millis(220))
+                                || (!had_focus && elapsed >= Duration::from_millis(1200))
+                            {
+                                dismiss_search_window(&app_handle_ev);
+                            }
+                        }
+                        WindowEvent::CloseRequested { api, .. } => {
+                            if st.keep_alive_secs.load(Ordering::Relaxed) > 0 {
+                                api.prevent_close();
+                                dismiss_search_window(&app_handle_ev);
+                            } else {
+                                app_handle_ev.exit(0);
+                            }
+                        }
+                        _ => {}
                     }
-                    unsafe {
-                        let _ = SetForegroundWindow(hwnd);
+                });
+
+                if preload {
+                    // 后台静默预热模式：不显示、不抢焦点，仅注册唤醒端口并收缩工作集，等待双击 Ctrl <16ms 瞬弹
+                    trim_working_set_async();
+                } else {
+                    let st = app.state::<UiState>();
+                    let gen = st.wake_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                    // 关键修复：WebView2 冷启动 build() 可能耗时 400~1200ms，必须在建窗完成、即将展示时重置计时！
+                    *st.last_shown_at.lock() = Instant::now();
+
+                    if let Ok(raw) = win.hwnd() {
+                        let hwnd = HWND(raw.0 as *mut _);
+                        if let Some(anchor) = compute_anchor(hwnd, anchor_right, anchor_bottom) {
+                            *st.search_anchor.lock() = Some(anchor);
+                            position_search_window(
+                                &win,
+                                anchor,
+                                DEFAULT_BAR_WIDTH_DIP,
+                                INITIAL_HEIGHT_DIP,
+                                true,
+                            );
+                        }
+                        let _ = win.show();
+                        let focused = unsafe { force_foreground_window(hwnd) };
+                        let _ = win.set_focus();
+                        *st.last_shown_at.lock() = Instant::now();
+                        if focused {
+                            st.had_focus.store(true, Ordering::Relaxed);
+                        }
+                        // 冷启动 90ms 后二次校验焦点，防止 WebView2 内部 Chromium 子窗异步就绪时短暂丢焦
+                        schedule_focus_verify(app.handle(), gen);
+                    } else {
+                        let _ = win.show();
+                        let _ = win.set_focus();
+                        *st.last_shown_at.lock() = Instant::now();
                     }
                 }
-                let _ = win.show();
-                let _ = win.set_focus();
 
-                // 启动本地极速唤醒监听（支持智能休眠模式下 <16ms 瞬开）
+                // 启动本地极速唤醒监听（支持智能休眠 / 常驻瞬开模式下 <16ms 瞬开）
                 if let Ok(listener) = TcpListener::bind("127.0.0.1:0") {
                     if let Ok(addr) = listener.local_addr() {
                         if let Some(ref client) = ipc_for_wake {
@@ -738,37 +892,6 @@ pub fn run_ui(
                         });
                     }
                 }
-
-                let app_handle = app.handle().clone();
-                win.on_window_event(move |event| {
-                    let st = app_handle.state::<UiState>();
-                    match event {
-                        WindowEvent::Focused(true) => {
-                            st.had_focus.store(true, Ordering::Relaxed);
-                        }
-                        WindowEvent::Focused(false) => {
-                            if st.is_hidden.load(Ordering::SeqCst) {
-                                return;
-                            }
-                            let elapsed = st.last_shown_at.lock().elapsed();
-                            if elapsed >= Duration::from_millis(450)
-                                || (st.had_focus.load(Ordering::Relaxed)
-                                    && elapsed >= Duration::from_millis(220))
-                            {
-                                dismiss_search_window(&app_handle);
-                            }
-                        }
-                        WindowEvent::CloseRequested { api, .. } => {
-                            if st.keep_alive_secs.load(Ordering::Relaxed) > 0 {
-                                api.prevent_close();
-                                dismiss_search_window(&app_handle);
-                            } else {
-                                app_handle.exit(0);
-                            }
-                        }
-                        _ => {}
-                    }
-                });
             } else {
                 let win = WebviewWindowBuilder::new(
                     app,
