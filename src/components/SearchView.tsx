@@ -1019,7 +1019,15 @@ export const SearchView: React.FC<Props> = ({
                   <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0" />
                   <span className="truncate">
                     {meta && meta.exists
-                      ? `${meta.extension} · ${meta.sizeDisplay} · ${meta.modifiedDisplay}`
+                      ? [
+                          meta.extension,
+                          meta.sizeDisplay && meta.sizeDisplay !== meta.extension
+                            ? meta.sizeDisplay
+                            : null,
+                          meta.modifiedDisplay,
+                        ]
+                          .filter(Boolean)
+                          .join(" · ")
                       : `NTFS ${formatCount(resp.totalIndexed)} · ${resp.elapsedMs.toFixed(1)} ms`}
                   </span>
                 </>

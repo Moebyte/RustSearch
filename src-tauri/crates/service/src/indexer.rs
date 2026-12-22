@@ -1052,27 +1052,52 @@ fn to_lower_into(src: &str, dst: &mut String) {
 }
 
 fn path_quality_bonus(path_lower: &str, is_dir: bool) -> i32 {
-    let mut bonus = if is_dir { 45 } else { 0 };
+    let mut bonus = if is_dir { 40 } else { 0 };
+    let name_lower = path_lower.rsplit('\\').next().unwrap_or(path_lower);
+    if name_lower.starts_with('.') {
+        bonus -= 240;
+    }
+    if is_dir && name_lower.bytes().filter(|&b| b == b'.').count() >= 2 {
+        bonus -= 90;
+    }
     if path_lower.contains("\\windows\\winsxs\\")
         || path_lower.contains("\\windows\\servicing\\")
         || path_lower.contains("\\$recycle.bin\\")
         || path_lower.contains("\\node_modules\\")
         || path_lower.contains("\\.git\\")
+        || path_lower.contains("\\__pycache__\\")
         || path_lower.contains("\\target\\debug\\")
         || path_lower.contains("\\target\\release\\build\\")
         || path_lower.contains("\\target\\release\\deps\\")
         || path_lower.contains("\\target\\release\\incremental\\")
         || path_lower.contains("\\appdata\\local\\temp\\")
+        || path_lower.contains("\\appdata\\local\\packages\\")
     {
-        bonus -= 450;
-    } else if path_lower.contains("\\windows\\") || path_lower.contains("\\programdata\\") {
-        bonus -= 160;
+        bonus -= 480;
+    } else if (path_lower.contains("\\appdata\\local\\")
+        || path_lower.contains("\\appdata\\roaming\\")
+        || path_lower.contains("\\appdata\\locallow\\"))
+        && !path_lower.contains("\\start menu\\")
+    {
+        bonus -= 300;
+    } else if (path_lower.contains("\\windows\\") || path_lower.contains("\\programdata\\"))
+        && !path_lower.contains("\\start menu\\")
+    {
+        bonus -= 180;
     }
-    if path_lower.ends_with(".exe") || path_lower.ends_with(".lnk") {
-        bonus += 35;
+    if !is_dir && (name_lower.ends_with(".exe") || name_lower.ends_with(".lnk")) {
+        if name_lower.contains("uninstall")
+            || name_lower.contains("uninst")
+            || name_lower.contains("crashpad")
+            || name_lower.contains("updater")
+        {
+            bonus -= 160;
+        } else {
+            bonus += 130;
+        }
     }
     let depth = path_lower.bytes().filter(|&b| b == b'\\').count() as i32;
-    bonus -= depth * 12;
+    bonus -= depth * 10;
     bonus
 }
 
@@ -1082,16 +1107,31 @@ fn score_match(
     pinyin_blob: &str,
     is_dir: bool,
 ) -> Option<i32> {
-    let dir_bonus = if is_dir { 35 } else { 0 };
+    let dir_bonus = if is_dir { 30 } else { 0 };
+    let stem = if !is_dir {
+        name_lower
+            .rsplit_once('.')
+            .filter(|(s, ext)| !s.is_empty() && !ext.is_empty() && ext.len() <= 8)
+            .map(|(s, _)| s)
+            .unwrap_or(name_lower)
+    } else {
+        name_lower
+    };
 
-    if name_lower == query_lower {
+    if name_lower == query_lower || stem == query_lower {
         return Some(2000 + dir_bonus);
+    }
+    if stem.starts_with(query_lower) {
+        return Some(1440 + dir_bonus - stem.len() as i32 * 2);
     }
     if name_lower.starts_with(query_lower) {
         return Some(1400 + dir_bonus - name_lower.len() as i32 * 2);
     }
+    if let Some(pos) = stem.find(query_lower) {
+        return Some(1020 + dir_bonus - pos as i32 * 6 - stem.len() as i32);
+    }
     if let Some(pos) = name_lower.find(query_lower) {
-        return Some(1000 + dir_bonus - pos as i32 * 5 - name_lower.len() as i32);
+        return Some(980 + dir_bonus - pos as i32 * 6 - name_lower.len() as i32);
     }
     // 拼音支持：首字母 + 全拼 + 多音字变体（以 `|` 分隔）
     if !pinyin_blob.is_empty() {
@@ -1117,21 +1157,34 @@ fn score_match(
             return best_py;
         }
     }
-    // 子序列模糊匹配（如 mf -> MoeFlyout）
+    // 子序列模糊匹配（带首字对齐、词边界与紧密度加分，如 dudull -> DuduLulu）
     let mut q_chars = query_lower.chars().peekable();
-    let mut score = 400 + dir_bonus;
+    let mut score = 420 + dir_bonus;
     let mut streak = 0;
-    for ch in name_lower.chars() {
+    let mut first_pos: Option<usize> = None;
+    let mut prev_sep = true;
+    for (idx, ch) in stem.chars().enumerate() {
+        let is_sep = matches!(ch, ' ' | '-' | '_' | '.');
         if q_chars.peek() == Some(&ch) {
             q_chars.next();
+            if first_pos.is_none() {
+                first_pos = Some(idx);
+            }
             streak += 1;
-            score += 12 + streak * 6;
+            score += 14 + streak * 6 + if prev_sep { 20 } else { 0 };
         } else {
             streak = 0;
         }
+        prev_sep = is_sep;
     }
     if q_chars.peek().is_none() {
-        return Some(score - name_lower.len() as i32 * 2);
+        let f = first_pos.unwrap_or(0);
+        if f == 0 {
+            score += 100;
+        } else {
+            score -= (f as i32).min(24) * 6;
+        }
+        return Some(score - stem.len() as i32 * 2);
     }
     None
 }

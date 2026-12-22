@@ -98,7 +98,28 @@ impl LocalCatalog {
         let mut entries = Vec::new();
         let mut seen = HashMap::new();
         for root in dirs_to_scan {
-            collect_shortcuts(&root, 0, &mut entries, &mut seen);
+            collect_shortcuts(&root, 0, 4, "应用程序 · 开始菜单", &mut entries, &mut seen);
+        }
+        // 同步扫描用户桌面与公共桌面顶层快捷方式（仅深度 0，避免递归遍历桌面大文件夹）
+        if let Ok(up) = std::env::var("USERPROFILE") {
+            collect_shortcuts(
+                &PathBuf::from(up).join("Desktop"),
+                0,
+                0,
+                "应用程序 · 桌面快捷方式",
+                &mut entries,
+                &mut seen,
+            );
+        }
+        if let Ok(pub_dir) = std::env::var("PUBLIC") {
+            collect_shortcuts(
+                &PathBuf::from(pub_dir).join("Desktop"),
+                0,
+                0,
+                "应用程序 · 公共桌面",
+                &mut entries,
+                &mut seen,
+            );
         }
         *self.apps.write() = entries;
     }
@@ -393,7 +414,7 @@ impl LocalCatalog {
                     None
                 }
             } else {
-                match_score(&q, &app.name_lower, &app.pinyin).map(|s| s + 260)
+                match_score(&q, &app.name_lower, &app.pinyin).map(|s| s + 340)
             };
 
             if let Some(sc) = base_score {
@@ -504,10 +525,12 @@ impl LocalCatalog {
 fn collect_shortcuts(
     dir: &Path,
     depth: usize,
+    max_depth: usize,
+    source_label: &str,
     out: &mut Vec<AppEntry>,
     seen: &mut HashMap<String, ()>,
 ) {
-    if depth > 4 {
+    if depth > max_depth {
         return;
     }
     let Ok(rd) = fs::read_dir(dir) else {
@@ -516,7 +539,9 @@ fn collect_shortcuts(
     for entry in rd.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            collect_shortcuts(&path, depth + 1, out, seen);
+            if depth < max_depth {
+                collect_shortcuts(&path, depth + 1, max_depth, source_label, out, seen);
+            }
             continue;
         }
         let ext = path
@@ -542,7 +567,7 @@ fn collect_shortcuts(
             name: stem.to_string(),
             name_lower: lower,
             pinyin,
-            parent: "应用程序 · 开始菜单".to_string(),
+            parent: source_label.to_string(),
             path: path.to_string_lossy().into_owned(),
         });
     }
@@ -667,16 +692,215 @@ pub fn is_within_one_typo(a: &str, b: &str) -> bool {
     edits <= 1
 }
 
-/// 对名称与拼音串进行综合匹配打分：精确 > 前缀 > 子串 > 拼音/多音字 > 词边界子序列 > 1-typo 拼写容错。
+/// 从文件名主干提取末尾语义化版本号（如 `DuduLulu-1.0.9.exe` -> `Some((1, 0, 9, 0))`），
+/// 同时返回去掉版本号后缀的基础名，用于自然版本倒序排列与避免 `1.0.10` 被长度扣分压在 `1.0.9` 下方。
+pub fn split_version_suffix(name: &str, is_dir: bool) -> (&str, Option<(u32, u32, u32, u32)>) {
+    let stem = if !is_dir {
+        name.rsplit_once('.')
+            .filter(|(s, ext)| !s.is_empty() && !ext.is_empty() && ext.len() <= 8)
+            .map(|(s, _)| s)
+            .unwrap_or(name)
+    } else {
+        name
+    };
+    let bytes = stem.as_bytes();
+    let mut end = bytes.len();
+    // 跳过末尾常见架构/变体后缀，如 -x64 / _setup
+    for suf in ["-x64", "_x64", "-win64", "-setup", "_setup", "-portable", "_portable"] {
+        if end > suf.len() && stem[..end].to_ascii_lowercase().ends_with(suf) {
+            end -= suf.len();
+            break;
+        }
+    }
+    let slice = &stem[..end];
+    // 从右侧找分隔符 `-` / `_` / ` ` 后的 `[vV]?digits(.digits)+`
+    for (idx, ch) in slice.char_indices().rev() {
+        if matches!(ch, '-' | '_' | ' ') {
+            let tail = &slice[idx + 1..];
+            let ver_str = tail
+                .strip_prefix('v')
+                .or_else(|| tail.strip_prefix('V'))
+                .unwrap_or(tail);
+            if let Some(v) = parse_dotted_version(ver_str) {
+                return (&slice[..idx], Some(v));
+            }
+            break;
+        }
+    }
+    (stem, None)
+}
+
+fn parse_dotted_version(s: &str) -> Option<(u32, u32, u32, u32)> {
+    let parts: Vec<&str> = s.split('.').collect();
+    if parts.len() < 2 || parts.len() > 4 {
+        return None;
+    }
+    let mut nums = [0u32; 4];
+    for (i, p) in parts.iter().enumerate() {
+        if p.is_empty() || p.len() > 5 || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        nums[i] = p.parse::<u32>().ok()?;
+    }
+    Some((nums[0], nums[1], nums[2], nums[3]))
+}
+
+/// 从完整查询串中提取核心名称词元（剥离 `f:` / `ext:` / `size:` / `dm:` / `!排除词` / `a:` 等修饰符）。
+pub fn extract_primary_query_token(raw_query: &str) -> Option<String> {
+    let mut best: Option<String> = None;
+    for raw in raw_query.split_whitespace() {
+        let lower = raw.to_lowercase();
+        if lower.is_empty()
+            || lower == "f:"
+            || lower == "folder:"
+            || lower == "file:"
+            || lower == "a:"
+            || lower == "app:"
+            || lower.starts_with('!')
+            || lower.starts_with("ext:")
+            || lower.starts_with("size:")
+            || lower.starts_with("dm:")
+        {
+            continue;
+        }
+        let cleaned = lower
+            .strip_prefix("f:")
+            .or_else(|| lower.strip_prefix("folder:"))
+            .or_else(|| lower.strip_prefix("file:"))
+            .or_else(|| lower.strip_prefix("a:"))
+            .or_else(|| lower.strip_prefix("app:"))
+            .unwrap_or(&lower)
+            .to_string();
+        if cleaned.is_empty() || cleaned.starts_with("*.") {
+            continue;
+        }
+        if best.as_ref().map(|b| cleaned.len() > b.len()).unwrap_or(true) {
+            best = Some(cleaned);
+        }
+    }
+    best
+}
+
+fn score_subsequence(q: &str, target_orig: &str, target_lower: &str, len_basis: usize) -> Option<i32> {
+    if q.chars().count() < 2 {
+        return None;
+    }
+    let orig_chars: Vec<char> = target_orig.chars().collect();
+    let lower_chars: Vec<char> = target_lower.chars().collect();
+    let mut qc = q.chars().peekable();
+    let mut score = 460i32;
+    let mut prev_matched = false;
+    let mut prev_sep = true;
+    let mut first_pos: Option<usize> = None;
+    let mut last_pos = 0usize;
+    let mut matched_cnt = 0usize;
+
+    for (idx, &ch) in lower_chars.iter().enumerate() {
+        let is_sep = matches!(ch, ' ' | '-' | '_' | '.' | '\\' | '/');
+        let is_camel = idx > 0
+            && orig_chars
+                .get(idx)
+                .map(|c| c.is_ascii_uppercase())
+                .unwrap_or(false)
+            && orig_chars
+                .get(idx - 1)
+                .map(|c| c.is_ascii_lowercase())
+                .unwrap_or(false);
+        if qc.peek() == Some(&ch) {
+            qc.next();
+            if first_pos.is_none() {
+                first_pos = Some(idx);
+            }
+            last_pos = idx;
+            matched_cnt += 1;
+            score += 20;
+            if prev_sep || is_camel {
+                score += 28;
+            }
+            if prev_matched {
+                score += 18;
+            }
+            prev_matched = true;
+        } else {
+            prev_matched = false;
+        }
+        prev_sep = is_sep;
+    }
+
+    if qc.peek().is_some() {
+        return None;
+    }
+
+    let first = first_pos.unwrap_or(0);
+    // 首字符对齐奖励：从位置 0 开始命中（如 dudull -> DuduLulu）显著高于中间截胡（如 com.moebyte.dudululu）
+    if first == 0 {
+        score += 120;
+    } else {
+        score -= (first as i32).min(24) * 8;
+    }
+    // 紧密度与覆盖率奖励：查询词越接近完整词干，得分越高
+    let span = (last_pos.saturating_sub(first) + 1).max(matched_cnt);
+    let gaps = span.saturating_sub(matched_cnt) as i32;
+    score -= gaps * 12;
+    let coverage_bonus = ((matched_cnt * 120) / len_basis.max(matched_cnt)) as i32;
+    score += coverage_bonus;
+    score -= (len_basis as i32) * 2;
+    Some(score)
+}
+
+/// 对名称与拼音串进行综合匹配打分：精确 > 前缀 > 子串 > 拼音/多音字 > 词边界/驼峰子序列 > 1-typo 拼写容错。
 pub fn match_score(q: &str, name_lower: &str, pinyin: &str) -> Option<i32> {
-    if name_lower == q {
+    match_score_cased(q, name_lower, name_lower, pinyin, false)
+}
+
+/// 保留原始大小写与文件主干信息的精细匹配打分（支持驼峰边界、`DuduLulu.exe` 去扩展名主干对齐与版本号长度豁免）。
+pub fn match_score_cased(
+    q: &str,
+    name_orig: &str,
+    name_lower: &str,
+    pinyin: &str,
+    is_dir: bool,
+) -> Option<i32> {
+    let (base_orig, ver_opt) = split_version_suffix(name_orig, is_dir);
+    let stem_orig = if !is_dir {
+        name_orig
+            .rsplit_once('.')
+            .filter(|(s, ext)| !s.is_empty() && !ext.is_empty() && ext.len() <= 8)
+            .map(|(s, _)| s)
+            .unwrap_or(name_orig)
+    } else {
+        name_orig
+    };
+    let stem_lower = stem_orig.to_lowercase();
+    let len_basis = if ver_opt.is_some() {
+        base_orig.chars().count().max(1)
+    } else {
+        stem_orig.chars().count().max(1)
+    };
+
+    if name_lower == q || stem_lower == q {
         return Some(2100);
+    }
+    if stem_lower.starts_with(q) {
+        return Some(1540 - len_basis as i32 * 2);
     }
     if name_lower.starts_with(q) {
         return Some(1500 - name_lower.len() as i32 * 2);
     }
+    if let Some(pos) = stem_lower.find(q) {
+        let boundary = if pos == 0
+            || matches!(
+                stem_lower.as_bytes().get(pos.saturating_sub(1)),
+                Some(b' ' | b'-' | b'_' | b'.')
+            ) {
+            60
+        } else {
+            0
+        };
+        return Some(1080 + boundary - pos as i32 * 6 - len_basis as i32 * 2);
+    }
     if let Some(pos) = name_lower.find(q) {
-        return Some(1050 - pos as i32 * 5 - name_lower.len() as i32);
+        return Some(1020 - pos as i32 * 6 - name_lower.len() as i32);
     }
     if !pinyin.is_empty() {
         for (idx, seg) in pinyin.split('|').enumerate() {
@@ -696,54 +920,180 @@ pub fn match_score(q: &str, name_lower: &str, pinyin: &str) -> Option<i32> {
         }
     }
 
-    // 有序子序列匹配（带词边界/连续命中加分，如 rsch -> rustsearch）
-    if q.chars().count() >= 2 {
-        let mut qc = q.chars().peekable();
-        let mut score = 460i32;
-        let mut prev_matched = false;
-        let mut prev_sep = true;
-        for ch in name_lower.chars() {
-            let is_sep = matches!(ch, ' ' | '-' | '_' | '.' | '\\' | '/');
-            if qc.peek() == Some(&ch) {
-                qc.next();
-                score += 18;
-                if prev_sep {
-                    score += 24;
-                }
-                if prev_matched {
-                    score += 14;
-                }
-                prev_matched = true;
-            } else {
-                prev_matched = false;
-            }
-            prev_sep = is_sep;
-        }
-        if qc.peek().is_none() {
-            return Some(score - name_lower.len() as i32);
+    if let Some(sc) = score_subsequence(q, stem_orig, &stem_lower, len_basis) {
+        return Some(sc);
+    }
+    if stem_lower.len() != name_lower.len() {
+        if let Some(sc) = score_subsequence(q, name_orig, name_lower, name_orig.chars().count()) {
+            return Some(sc - 40);
         }
     }
 
     // 1-typo 拼写容错匹配（支持对 stem 或前部窗口容错 1 个错字/漏字/多字/相邻换位）
-    if q.is_ascii() && q.len() >= 4 && name_lower.is_ascii() {
-        let stem = name_lower
-            .rsplit_once('.')
-            .map(|(s, _)| s)
-            .unwrap_or(name_lower);
-        if is_within_one_typo(q, stem) || is_within_one_typo(q, name_lower) {
-            return Some(620 - name_lower.len() as i32);
+    if q.is_ascii() && q.len() >= 4 && stem_lower.is_ascii() {
+        if is_within_one_typo(q, &stem_lower) || is_within_one_typo(q, name_lower) {
+            return Some(620 - len_basis as i32);
         }
-        // 也允许查询词与 stem 前缀窗口（长度 q.len()-1..=q.len()+1）距离 ≤ 1
-        let max_w = (q.len() + 1).min(stem.len());
+        let max_w = (q.len() + 1).min(stem_lower.len());
         let min_w = q.len().saturating_sub(1);
         for w in min_w..=max_w {
-            if w >= 4 && stem.is_char_boundary(w) && is_within_one_typo(q, &stem[..w]) {
-                return Some(560 - name_lower.len() as i32);
+            if w >= 4 && stem_lower.is_char_boundary(w) && is_within_one_typo(q, &stem_lower[..w]) {
+                return Some(560 - len_basis as i32);
             }
         }
     }
 
     None
+}
+
+/// 判断路径是否为噪音/隐藏/应用内部数据目录，并综合文件类型（主程序 / 版本安装包 / 用户目录）计算智能质量分。
+pub fn smart_path_and_type_bonus(
+    query_lower: &str,
+    name: &str,
+    path_lower: &str,
+    is_dir: bool,
+    dialog_mode: bool,
+) -> i32 {
+    let mut bonus = 0i32;
+    let name_lower = name.to_lowercase();
+    let (_, ver_opt) = split_version_suffix(name, is_dir);
+    let query_wants_dot = query_lower.starts_with('.') || query_lower.contains(" .");
+    let query_wants_appdata = query_lower.contains("appdata") || query_lower.contains("roaming");
+
+    // 1. 隐藏点目录/点文件降权（如 `.dudululu-keys` / `.vscode` / `.cache`）
+    if name_lower.starts_with('.') && !query_wants_dot {
+        bonus -= 280;
+    }
+
+    // 2. 反向域名内部数据目录降权（如 `com.moebyte.dudululu.desktop`）
+    if is_dir
+        && !query_lower.contains('.')
+        && name_lower.bytes().filter(|&b| b == b'.').count() >= 2
+    {
+        bonus -= 110;
+    }
+
+    // 3. 系统/缓存/构建产物/AppData 噪音路径分级降权
+    if path_lower.contains("\\windows\\winsxs\\")
+        || path_lower.contains("\\windows\\servicing\\")
+        || path_lower.contains("\\$recycle.bin\\")
+        || path_lower.contains("\\node_modules\\")
+        || path_lower.contains("\\.git\\")
+        || path_lower.contains("\\__pycache__\\")
+        || path_lower.contains("\\target\\debug\\")
+        || path_lower.contains("\\target\\release\\build\\")
+        || path_lower.contains("\\target\\release\\deps\\")
+        || path_lower.contains("\\target\\release\\incremental\\")
+        || path_lower.contains("\\appdata\\local\\temp\\")
+        || path_lower.contains("\\appdata\\local\\packages\\")
+    {
+        bonus -= 520;
+    } else if !query_wants_appdata
+        && (path_lower.contains("\\appdata\\local\\")
+            || path_lower.contains("\\appdata\\roaming\\")
+            || path_lower.contains("\\appdata\\locallow\\"))
+    {
+        // 特例：Start Menu 快捷方式在 AppData\Roaming\Microsoft\Windows\Start Menu，不应降权
+        if !path_lower.contains("\\start menu\\") {
+            bonus -= 340;
+        }
+    } else if path_lower.contains("\\windows\\")
+        || path_lower.contains("\\programdata\\")
+        || path_lower.contains("\\.cache\\")
+        || path_lower.contains("\\cache\\")
+        || path_lower.contains("\\logs\\")
+    {
+        if !path_lower.contains("\\start menu\\") {
+            bonus -= 200;
+        }
+    }
+
+    // 4. 按场景（普通启动器 vs 文件对话框）对可执行程序与目录差异化加权
+    let is_exec = !is_dir
+        && (name_lower.ends_with(".exe")
+            || name_lower.ends_with(".lnk")
+            || name_lower.ends_with(".appref-ms"));
+    let is_junk_exec = is_exec
+        && (name_lower.contains("uninstall")
+            || name_lower.contains("uninst")
+            || name_lower.contains("crashpad")
+            || name_lower.contains("updater")
+            || name_lower.contains("elevat")
+            || name_lower.contains("helper")
+            || name_lower.contains("卸载"));
+    let is_installer_exec = is_exec
+        && (name_lower.contains("setup")
+            || name_lower.contains("installer")
+            || ver_opt.is_some());
+
+    if dialog_mode {
+        if is_dir {
+            bonus += 130;
+        } else if is_exec {
+            bonus -= 40;
+        }
+    } else if is_exec {
+        if is_junk_exec {
+            bonus -= 180;
+        } else if is_installer_exec {
+            // 带版本号的发布包/安装包（如 DuduLulu-1.0.9.exe）：排在主程序和主目录之后，高于点目录与 AppData
+            bonus += 60;
+        } else {
+            // 干净主程序（如 DuduLulu.exe / 快捷方式）：启动器模式下强优先！
+            bonus += 220;
+        }
+    } else if is_dir {
+        bonus += 105;
+    }
+
+    // 5. 常用用户目录轻微加权 + 路径深度衰减
+    if path_lower.contains("\\desktop\\")
+        || path_lower.contains("\\documents\\")
+        || path_lower.contains("\\downloads\\")
+        || path_lower.contains("\\soft\\")
+    {
+        bonus += 30;
+    }
+    let depth = path_lower.bytes().filter(|&b| b == b'\\').count() as i32;
+    bonus -= depth * 10;
+
+    bonus
+}
+
+/// 综合计算单条全盘文件结果的最终排序分（兼容旧版与新版服务，热更新 rustsearch.exe 即刻生效）。
+pub fn smart_file_rank_score(
+    raw_query: &str,
+    name: &str,
+    path: &str,
+    is_dir: bool,
+    dialog_mode: bool,
+    service_score: i32,
+) -> i32 {
+    let q_lower = raw_query.trim().to_lowercase();
+    let path_lower = path.to_lowercase();
+    let quality = smart_path_and_type_bonus(&q_lower, name, &path_lower, is_dir, dialog_mode);
+
+    if let Some(primary) = extract_primary_query_token(raw_query) {
+        let name_lower = name.to_lowercase();
+        let py = extract_pinyin_index(name);
+        if let Some(m) = match_score_cased(&primary, name, &name_lower, &py, is_dir) {
+            return m + quality;
+        }
+    }
+    service_score + quality / 2
+}
+
+/// 统一排序比较器：分数降序 -> 版本号自然降序（如 1.0.10 > 1.0.9 > 1.0.1 > 1.0.0）-> 名称长度升序。
+pub fn compare_ranked_items(a: &SearchResultItem, b: &SearchResultItem) -> std::cmp::Ordering {
+    b.score
+        .cmp(&a.score)
+        .then_with(|| {
+            let (_, va) = split_version_suffix(&a.name, a.is_dir);
+            let (_, vb) = split_version_suffix(&b.name, b.is_dir);
+            vb.cmp(&va)
+        })
+        .then_with(|| a.name.len().cmp(&b.name.len()))
+        .then_with(|| a.name.cmp(&b.name))
 }
 
 fn load_history() -> HistoryStore {
@@ -972,5 +1322,69 @@ mod tests {
         catalog.record_open_with_query(Some("rustsearch"), "E:\\RustSearch", "dir", true);
         let (p2, _) = catalog.query_affinity_bonus("rust", "E:\\RustSearch");
         assert!(p2 >= 900);
+    }
+
+    #[test]
+    fn test_smart_ranking_dudululu_and_versions() {
+        let q = "dudull";
+        let mk = |name: &str, path: &str, is_dir: bool| SearchResultItem {
+            id: path.to_string(),
+            kind: if is_dir { "dir" } else { "file" }.into(),
+            name: name.to_string(),
+            subtitle: String::new(),
+            path: path.to_string(),
+            is_dir,
+            score: smart_file_rank_score(q, name, path, is_dir, false, 500),
+            icon: None,
+            is_favorite: false,
+            in_scope: false,
+            learned: false,
+        };
+
+        let mut list = vec![
+            mk(".dudululu-keys", "D:\\Home\\.dudululu-keys", true),
+            mk(
+                "com.example.dudululu.desktop",
+                "D:\\Profile\\AppData\\Local\\com.example.dudululu.desktop",
+                true,
+            ),
+            mk(
+                "DuduLulu-1.0.0.exe",
+                "E:\\Work\\DuduLulu\\releases\\DuduLulu-1.0.0.exe",
+                false,
+            ),
+            mk(
+                "DuduLulu-1.0.10.exe",
+                "E:\\Work\\DuduLulu\\releases\\DuduLulu-1.0.10.exe",
+                false,
+            ),
+            mk(
+                "DuduLulu-1.0.9.exe",
+                "E:\\Work\\DuduLulu\\releases\\DuduLulu-1.0.9.exe",
+                false,
+            ),
+            mk(
+                "DuduLulu-1.0.1.exe",
+                "E:\\Work\\DuduLulu\\releases\\DuduLulu-1.0.1.exe",
+                false,
+            ),
+            mk("DuduLulu", "E:\\Work\\DuduLulu", true),
+            mk(
+                "DuduLulu.exe",
+                "E:\\Work\\DuduLulu\\releases\\DuduLulu.exe",
+                false,
+            ),
+        ];
+
+        list.sort_by(compare_ranked_items);
+        let names: Vec<&str> = list.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names[0], "DuduLulu.exe");
+        assert_eq!(names[1], "DuduLulu");
+        assert_eq!(names[2], "DuduLulu-1.0.10.exe");
+        assert_eq!(names[3], "DuduLulu-1.0.9.exe");
+        assert_eq!(names[4], "DuduLulu-1.0.1.exe");
+        assert_eq!(names[5], "DuduLulu-1.0.0.exe");
+        assert_eq!(names[6], ".dudululu-keys");
+        assert_eq!(names[7], "com.example.dudululu.desktop");
     }
 }

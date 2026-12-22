@@ -1495,16 +1495,27 @@ fn execute_unified_search(
         }
     }
 
-    // 3. 全盘 NTFS MFT 服务搜索（仅在非 `a:` 纯应用搜索且非网页搜索关键字时）
+    // 3. 全盘 NTFS MFT 服务搜索（拉宽候选池至 3× 并在守护层做智能路径/类型/版本重排，热更新即刻生效）
     let is_app_only = trimmed.starts_with("a:") || trimmed.starts_with("app:");
     let is_web_kw = items.iter().any(|it| it.kind == "web");
     if !is_app_only && !is_web_kw {
-        if let Ok((hits, _)) = pipe_client::search_files(trimmed, max_items, cfg.exclude_patterns.clone()) {
+        let fetch_limit = (max_items * 3).clamp(48, 80);
+        if let Ok((hits, _)) =
+            pipe_client::search_files(trimmed, fetch_limit, cfg.exclude_patterns.clone())
+        {
             for hit in hits {
                 let key = hit.path.to_lowercase();
                 if !seen.insert(key) {
                     continue;
                 }
+                let ranked = crate::apps::smart_file_rank_score(
+                    trimmed,
+                    &hit.name,
+                    &hit.path,
+                    hit.is_dir,
+                    dialog_mode,
+                    hit.score,
+                );
                 let bonus = core.catalog.frecency_bonus(&hit.path);
                 let (affinity, learned) = core.catalog.query_affinity_bonus(trimmed, &hit.path);
                 let is_fav = cfg.is_favorite(&hit.path);
@@ -1515,7 +1526,7 @@ fn execute_unified_search(
                     subtitle: hit.parent,
                     path: hit.path,
                     is_dir: hit.is_dir,
-                    score: hit.score + bonus + affinity + if is_fav { 500 } else { 0 },
+                    score: ranked + bonus + affinity + if is_fav { 500 } else { 0 },
                     icon: None,
                     is_favorite: is_fav,
                     in_scope: false,
@@ -1525,7 +1536,7 @@ fn execute_unified_search(
         }
     }
 
-    items.sort_by(|a, b| b.score.cmp(&a.score).then(a.name.len().cmp(&b.name.len())));
+    items.sort_by(crate::apps::compare_ranked_items);
     items.truncate(max_items);
 
     // 只给最终展示的 Top N 条目提取/命中 Windows 原生 Shell 图标缓存，零多余开销
