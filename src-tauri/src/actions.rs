@@ -21,16 +21,18 @@ use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM
 use windows::Win32::Foundation::HGLOBAL;
 use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
-    VIRTUAL_KEY, VK_RETURN,
+    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
+    KEYEVENTF_UNICODE, VIRTUAL_KEY, VK_CONTROL, VK_LCONTROL, VK_RCONTROL, VK_RETURN,
 };
 use windows::Win32::UI::Shell::{
-    ILClone, ILCreateFromPathW, ILFindLastID, ILFree, ILRemoveLastID, SHEmptyRecycleBinW,
-    SHFileOperationW, SHOpenFolderAndSelectItems, ShellExecuteExW, ShellExecuteW, FOF_ALLOWUNDO,
-    FOF_NOCONFIRMATION, FO_DELETE, SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW,
-    SHERB_NOCONFIRMATION, SHFILEOPSTRUCTW,
+    DragQueryFileW, ILClone, ILCreateFromPathW, ILFindLastID, ILFree, ILRemoveLastID,
+    SHEmptyRecycleBinW, SHFileOperationW, SHOpenFolderAndSelectItems, ShellExecuteExW,
+    ShellExecuteW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FO_DELETE, HDROP, SEE_MASK_INVOKEIDLIST,
+    SHELLEXECUTEINFOW, SHERB_NOCONFIRMATION, SHFILEOPSTRUCTW,
 };
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, GetWindowTextW, SW_SHOWNORMAL,
+};
 
 use crate::apps::SearchResultItem;
 use crate::config::{AppConfig, CustomCommand, WebSearchRule};
@@ -455,37 +457,70 @@ pub fn open_terminal_in_dir(path: &str, is_dir: bool) -> Result<(), String> {
     if Command::new("wt.exe").args(["-d", &dir_str]).spawn().is_ok() {
         return Ok(());
     }
+    let escaped = ps_escape(&dir_str);
     Command::new("powershell.exe")
-        .args(["-NoExit", "-Command", &format!("Set-Location -LiteralPath '{dir_str}'")])
+        .args([
+            "-NoExit",
+            "-Command",
+            &format!("Set-Location -LiteralPath '{escaped}'"),
+        ])
         .spawn()
         .map_err(|e| format!("Failed to launch terminal: {e}"))?;
     Ok(())
 }
 
-/// 用 VS Code 打开文件或文件夹（优先 `code.cmd`，兼容 PATH 与默认用户安装路径）。
+/// 用 VS Code 打开文件或文件夹：
+/// 1. 优先直接启动已安装的 `Code.exe`（零控制台闪烁，不依赖 PATH）；
+/// 2. 其次在 `PATH` 中真实检索 `code.exe` / `code.cmd`，彻底避免 `cmd /C code` 假成功导致兜底分支失效。
 pub fn open_in_vscode(path: &str) -> Result<(), String> {
-    if Command::new("cmd.exe")
-        .args(["/C", "code", path])
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .is_ok()
-    {
-        return Ok(());
-    }
+    let mut direct_candidates = Vec::new();
     if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
-        let fallback = Path::new(&local_app)
-            .join("Programs")
-            .join("Microsoft VS Code")
-            .join("Code.exe");
-        if fallback.exists() {
-            Command::new(fallback)
+        direct_candidates.push(
+            Path::new(&local_app)
+                .join("Programs")
+                .join("Microsoft VS Code")
+                .join("Code.exe"),
+        );
+    }
+    if let Ok(pf) = std::env::var("ProgramFiles") {
+        direct_candidates.push(Path::new(&pf).join("Microsoft VS Code").join("Code.exe"));
+    }
+    if let Ok(pf86) = std::env::var("ProgramFiles(x86)") {
+        direct_candidates.push(Path::new(&pf86).join("Microsoft VS Code").join("Code.exe"));
+    }
+    for exe in direct_candidates {
+        if exe.is_file() {
+            Command::new(&exe)
                 .arg(path)
                 .spawn()
                 .map_err(|e| format!("启动 VS Code 失败: {e}"))?;
             return Ok(());
         }
     }
-    Err("未检测到 VS Code（请确认 `code` 在 PATH 中）".into())
+
+    if let Some(path_os) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_os) {
+            let exe = dir.join("code.exe");
+            if exe.is_file() {
+                Command::new(&exe)
+                    .arg(path)
+                    .spawn()
+                    .map_err(|e| format!("启动 VS Code 失败: {e}"))?;
+                return Ok(());
+            }
+            let cmd = dir.join("code.cmd");
+            if cmd.is_file() {
+                Command::new("cmd.exe")
+                    .args(["/C", &cmd.to_string_lossy(), path])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .spawn()
+                    .map_err(|e| format!("启动 VS Code 失败: {e}"))?;
+                return Ok(());
+            }
+        }
+    }
+
+    Err("未检测到 VS Code（请确认已安装 VS Code 或将 code 加入 PATH）".into())
 }
 
 /// 匹配用户自定义快捷命令（例如 `ssh prod` / `deploy`）。
@@ -540,13 +575,42 @@ pub fn execute_custom_command(payload_json: &str) -> Result<(), String> {
         args: String,
     }
     let p: CustomPayload = serde_json::from_str(payload_json).map_err(|e| e.to_string())?;
-    let mut cmd = Command::new("cmd.exe");
-    let full = if p.args.trim().is_empty() {
-        format!("start \"\" \"{}\"", p.program)
-    } else {
-        format!("start \"\" \"{}\" {}", p.program, p.args)
+    let prog = p.program.trim();
+    if prog.is_empty() {
+        return Err("自定义命令程序路径为空".into());
+    }
+    let args = p.args.trim();
+
+    // 优先使用原生 ShellExecuteW（原生处理带空格路径、参数与 URL，彻底避开 Rust Command::arg 转义 \" 坑）
+    let target_w: Vec<u16> = prog.encode_utf16().chain(std::iter::once(0)).collect();
+    let params_w: Vec<u16> = args.encode_utf16().chain(std::iter::once(0)).collect();
+    let h = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(target_w.as_ptr()),
+            if args.is_empty() {
+                PCWSTR::null()
+            } else {
+                PCWSTR(params_w.as_ptr())
+            },
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
     };
-    cmd.args(["/C", &full])
+    if (h.0 as isize) > 32 {
+        return Ok(());
+    }
+
+    // 兜底：若用户填的是 cmd 内建命令，用 raw_arg 原样传递，不转义双引号
+    let safe_prog = prog.replace('"', "");
+    let raw = if args.is_empty() {
+        format!("/C start \"\" \"{safe_prog}\"")
+    } else {
+        format!("/C start \"\" \"{safe_prog}\" {args}")
+    };
+    Command::new("cmd.exe")
+        .raw_arg(raw)
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map_err(|e| format!("执行自定义命令失败: {e}"))?;
@@ -1140,9 +1204,17 @@ pub fn is_terminal_window(hwnd: HWND) -> bool {
     class == "CASCADIA_HOSTING_WINDOW_CLASS" || class == "ConsoleWindowClass"
 }
 
-/// 读取剪贴板中的有效本地路径（支持纯文本路径、带引号路径、file:/// 路径以及资源管理器 Ctrl+C 复制的 CF_HDROP）。
+/// 读取剪贴板中的有效本地路径（优先支持资源管理器 Ctrl+C 复制的 CF_HDROP，其次支持纯文本路径、带引号路径与 file:/// 路径）。
 /// 返回 `(真实目录或文件路径, is_dir)`；若剪贴板不是合法存在的本地路径则返回 `None`。
 pub fn get_clipboard_valid_path() -> Option<(std::path::PathBuf, bool)> {
+    // 1. 优先读取资源管理器 Ctrl+C 产生的 CF_HDROP（支持直接复制文件或文件夹）
+    if let Some(p) = read_clipboard_first_drop_file() {
+        if let Ok(meta) = std::fs::metadata(&p) {
+            return Some((p, meta.is_dir()));
+        }
+    }
+
+    // 2. 回退读取纯文本路径（Ctrl+Shift+C / 手动复制的路径文本）
     let raw = read_clipboard_text()?;
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 320 || trimmed.contains('\n') || trimmed.contains('\r') {
@@ -1176,6 +1248,38 @@ pub fn get_clipboard_valid_path() -> Option<(std::path::PathBuf, bool)> {
     Some((p, meta.is_dir()))
 }
 
+fn read_clipboard_first_drop_file() -> Option<std::path::PathBuf> {
+    unsafe {
+        if OpenClipboard(HWND::default()).is_err() {
+            return None;
+        }
+        let result = (|| {
+            let handle = GetClipboardData(CF_HDROP).ok()?;
+            if handle.0.is_null() {
+                return None;
+            }
+            let hdrop = HDROP(handle.0);
+            let count = DragQueryFileW(hdrop, u32::MAX, None);
+            if count == 0 {
+                return None;
+            }
+            let len = DragQueryFileW(hdrop, 0, None);
+            if len == 0 || len > 1024 {
+                return None;
+            }
+            let mut buf = vec![0u16; (len as usize) + 1];
+            let copied = DragQueryFileW(hdrop, 0, Some(&mut buf));
+            if copied == 0 {
+                return None;
+            }
+            let s = String::from_utf16_lossy(&buf[..copied as usize]);
+            Some(std::path::PathBuf::from(s))
+        })();
+        let _ = CloseClipboard();
+        result
+    }
+}
+
 fn read_clipboard_text() -> Option<String> {
     unsafe {
         if OpenClipboard(HWND::default()).is_err() {
@@ -1205,19 +1309,121 @@ fn read_clipboard_text() -> Option<String> {
     }
 }
 
-/// Listary 经典终端 Ctrl+G：向当前 Windows Terminal / PowerShell / CMD 发送 `cd "<path>"` 并回车（不污染剪贴板）。
+fn is_cmd_terminal_title(title: &str) -> bool {
+    let lower = title.to_lowercase();
+    (lower.contains("command prompt")
+        || lower.contains("命令提示符")
+        || lower.contains("cmd.exe"))
+        && !lower.contains("powershell")
+        && !lower.contains("pwsh")
+}
+
+pub fn build_terminal_cd_command(target_dir: &Path, is_cmd: bool) -> String {
+    if is_cmd {
+        format!("cd /d \"{}\"", target_dir.display())
+    } else {
+        format!("cd \"{}\"", target_dir.display())
+    }
+}
+
+/// Listary 经典终端 Ctrl+G：后台等待 Ctrl 键松开（必要时补发 Ctrl 抬起），
+/// 防止 SendInput 撞上按住的 Ctrl 触发 Ctrl+C/Ctrl+Enter 全屏；同时自动识别 CMD 补 `/d` 跨盘跳转。
 pub fn send_cd_to_terminal(target_dir: &Path) {
-    let cmd = format!("cd \"{}\"", target_dir.display());
-    let mut inputs: Vec<INPUT> = Vec::with_capacity(cmd.len() * 2 + 2);
+    let target = target_dir.to_path_buf();
+    let is_cmd = unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            false
+        } else {
+            let mut buf = [0u16; 256];
+            let len = GetWindowTextW(fg, &mut buf);
+            let title = if len > 0 {
+                String::from_utf16_lossy(&buf[..len as usize])
+            } else {
+                String::new()
+            };
+            is_cmd_terminal_title(&title)
+        }
+    };
 
-    for u in cmd.encode_utf16() {
+    std::thread::spawn(move || {
+        // 最多等 220ms 让用户自然松开 Ctrl，避免抢发产生 Ctrl+C / Ctrl+Enter
+        for _ in 0..15 {
+            let ctrl_down = unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) } < 0;
+            if !ctrl_down {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+
+        // 若用户仍未松开 Ctrl，主动发送左右 Ctrl KEYUP 确保后续按键不受修饰键干扰
+        if unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) } < 0 {
+            let release_ctrl = [
+                INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VK_LCONTROL,
+                            dwFlags: KEYEVENTF_KEYUP,
+                            ..Default::default()
+                        },
+                    },
+                },
+                INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VK_RCONTROL,
+                            dwFlags: KEYEVENTF_KEYUP,
+                            ..Default::default()
+                        },
+                    },
+                },
+            ];
+            unsafe {
+                let _ = SendInput(&release_ctrl, std::mem::size_of::<INPUT>() as i32);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        let cmd = build_terminal_cd_command(&target, is_cmd);
+        let mut inputs: Vec<INPUT> = Vec::with_capacity(cmd.len() * 2 + 2);
+
+        for u in cmd.encode_utf16() {
+            inputs.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(0),
+                        wScan: u,
+                        dwFlags: KEYEVENTF_UNICODE,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            });
+            inputs.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(0),
+                        wScan: u,
+                        dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            });
+        }
+
+        // Enter
         inputs.push(INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
-                    wVk: VIRTUAL_KEY(0),
-                    wScan: u,
-                    dwFlags: KEYEVENTF_UNICODE,
+                    wVk: VK_RETURN,
+                    wScan: 0,
+                    dwFlags: Default::default(),
                     time: 0,
                     dwExtraInfo: 0,
                 },
@@ -1227,45 +1433,19 @@ pub fn send_cd_to_terminal(target_dir: &Path) {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
-                    wVk: VIRTUAL_KEY(0),
-                    wScan: u,
-                    dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                    wVk: VK_RETURN,
+                    wScan: 0,
+                    dwFlags: KEYEVENTF_KEYUP,
                     time: 0,
                     dwExtraInfo: 0,
                 },
             },
         });
-    }
 
-    // Enter
-    inputs.push(INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: VK_RETURN,
-                wScan: 0,
-                dwFlags: Default::default(),
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        },
+        unsafe {
+            let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+        }
     });
-    inputs.push(INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: VK_RETURN,
-                wScan: 0,
-                dwFlags: KEYEVENTF_KEYUP,
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        },
-    });
-
-    unsafe {
-        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-    }
 }
 
 fn url_encode(s: &str) -> String {
@@ -1327,5 +1507,18 @@ mod tests {
         assert!(script.contains("Stop-Process -Id $p.ProcessId -Force"));
         assert!(script.contains("if (-not $copied)"));
         assert!(script.contains("rustsearch.exe"));
+    }
+
+    #[test]
+    fn test_terminal_cd_command_and_cmd_detection() {
+        assert!(is_cmd_terminal_title("Command Prompt"));
+        assert!(is_cmd_terminal_title("管理员: 命令提示符"));
+        assert!(is_cmd_terminal_title("C:\\Windows\\system32\\cmd.exe"));
+        assert!(!is_cmd_terminal_title("Windows PowerShell"));
+        assert!(!is_cmd_terminal_title("pwsh"));
+
+        let p = Path::new("E:\\Projects\\My App");
+        assert_eq!(build_terminal_cd_command(p, true), "cd /d \"E:\\Projects\\My App\"");
+        assert_eq!(build_terminal_cd_command(p, false), "cd \"E:\\Projects\\My App\"");
     }
 }

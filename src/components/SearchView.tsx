@@ -452,7 +452,7 @@ export const SearchView: React.FC<Props> = ({
         id: "copy_path",
         label: zhMode ? "复制路径至剪贴板" : "Copy Full Path",
         keywords: "fzlj path copy clipboard 路径",
-        hint: "Path",
+        hint: "Ctrl+Shift+C",
         icon: <Copy className="w-4 h-4 text-sky-500" />,
       },
       {
@@ -664,6 +664,30 @@ export const SearchView: React.FC<Props> = ({
     }
 
     if (actionMode && activeItem) {
+      const inp = inputRef.current;
+      const noTextSelection = !inp || inp.selectionStart === inp.selectionEnd;
+      const keyLower = e.key.toLowerCase();
+
+      if (e.ctrlKey && e.shiftKey && keyLower === "c") {
+        e.preventDefault();
+        runAction("copy_path");
+        return;
+      }
+      if (e.ctrlKey && !e.shiftKey && !e.altKey && noTextSelection && keyLower === "c") {
+        e.preventDefault();
+        runAction("copy_file");
+        return;
+      }
+      if (e.ctrlKey && !e.shiftKey && !e.altKey && noTextSelection && keyLower === "x") {
+        e.preventDefault();
+        runAction("cut_file");
+        return;
+      }
+      if (e.key === "Delete" && actionFilter.length === 0) {
+        e.preventDefault();
+        runAction("recycle");
+        return;
+      }
       if (e.key === "Escape") {
         e.preventDefault();
         if (submenuStack.length > 0) {
@@ -798,6 +822,34 @@ export const SearchView: React.FC<Props> = ({
         runAction("properties");
       } else {
         openItem(activeItem, e.ctrlKey);
+      }
+      return;
+    }
+
+    if (showPanel && canShowActions(activeItem)) {
+      const inp = inputRef.current;
+      const noTextSelection = !inp || inp.selectionStart === inp.selectionEnd;
+      const caretAtEnd = !inp || (inp.selectionStart === query.length && inp.selectionEnd === query.length);
+      const keyLower = e.key.toLowerCase();
+
+      if (e.ctrlKey && e.shiftKey && keyLower === "c") {
+        e.preventDefault();
+        runAction("copy_path");
+        return;
+      }
+      if (e.ctrlKey && !e.shiftKey && !e.altKey && noTextSelection && keyLower === "c") {
+        e.preventDefault();
+        runAction("copy_file");
+        return;
+      }
+      if (e.ctrlKey && !e.shiftKey && !e.altKey && noTextSelection && keyLower === "x") {
+        e.preventDefault();
+        runAction("cut_file");
+        return;
+      }
+      if (e.key === "Delete" && caretAtEnd) {
+        e.preventDefault();
+        runAction("recycle");
       }
     }
   };
@@ -1286,7 +1338,29 @@ export const SearchView: React.FC<Props> = ({
               >
                 {resp.items.length === 0 ? (
                   <div className="h-[48px] flex items-center justify-center text-xs text-zinc-400 px-3 text-center">
-                    {t.search.noMatch}
+                    {(() => {
+                      const parts = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+                      const filterOnly =
+                        parts.length > 0 &&
+                        parts.every(
+                          (p) =>
+                            p === "f:" ||
+                            p === "folder:" ||
+                            p === "dir:" ||
+                            p === "file:" ||
+                            p === "a:" ||
+                            p === "app:" ||
+                            p.startsWith("dm:") ||
+                            p.startsWith("size:") ||
+                            p.startsWith("!"),
+                        );
+                      if (filterOnly) {
+                        return zh
+                          ? "请继续输入文件名或扩展名（例如 ext:docx 或关键词）"
+                          : "Keep typing a filename or extension (e.g. ext:docx)";
+                      }
+                      return t.search.noMatch;
+                    })()}
                   </div>
                 ) : (
                   resp.items.map((item, idx) => {
