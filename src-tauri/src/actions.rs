@@ -12,6 +12,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HANDLE, HWND};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW,
     SetClipboardData,
@@ -24,7 +25,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VIRTUAL_KEY, VK_RETURN,
 };
 use windows::Win32::UI::Shell::{
-    SHEmptyRecycleBinW, SHFileOperationW, ShellExecuteExW, ShellExecuteW, FOF_ALLOWUNDO,
+    ILClone, ILCreateFromPathW, ILFindLastID, ILFree, ILRemoveLastID, SHEmptyRecycleBinW,
+    SHFileOperationW, SHOpenFolderAndSelectItems, ShellExecuteExW, ShellExecuteW, FOF_ALLOWUNDO,
     FOF_NOCONFIRMATION, FO_DELETE, SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW,
     SHERB_NOCONFIRMATION, SHFILEOPSTRUCTW,
 };
@@ -392,6 +394,51 @@ pub fn shell_open(target: &str, verb: &str) -> Result<(), String> {
     if (h.0 as isize) <= 32 {
         return Err(format!("ShellExecute({verb}) failed for {target}"));
     }
+    Ok(())
+}
+
+/// 在资源管理器中打开文件/文件夹所在目录并精准选中该条目：
+/// 1. 优先调用原生 Win32 Shell API `SHOpenFolderAndSelectItems`（完美支持中文/空格/逗号路径，且能复用已打开的同目录窗口）；
+/// 2. 回退使用 `CommandExt::raw_arg` 传入未转义的 `/select,"..."`，彻底避免 Rust `Command::arg` 转义 `\"` 导致 explorer 退回桌面/此电脑。
+pub fn reveal_in_explorer(path: &str) -> Result<(), String> {
+    let normalized = path.replace('/', "\\");
+    let wide: Vec<u16> = normalized.encode_utf16().chain(std::iter::once(0)).collect();
+
+    let shell_ok = unsafe {
+        let co_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let item_pidl = ILCreateFromPathW(PCWSTR(wide.as_ptr()));
+        let res = if !item_pidl.is_null() {
+            let parent_pidl = ILClone(item_pidl);
+            let r = if !parent_pidl.is_null() && ILRemoveLastID(Some(parent_pidl)).as_bool() {
+                let child_pidl = ILFindLastID(item_pidl) as *const _;
+                let children = [child_pidl];
+                SHOpenFolderAndSelectItems(parent_pidl, Some(&children), 0).is_ok()
+            } else {
+                SHOpenFolderAndSelectItems(item_pidl, None, 0).is_ok()
+            };
+            if !parent_pidl.is_null() {
+                ILFree(Some(parent_pidl));
+            }
+            ILFree(Some(item_pidl));
+            r
+        } else {
+            false
+        };
+        if co_hr.is_ok() {
+            CoUninitialize();
+        }
+        res
+    };
+
+    if shell_ok {
+        return Ok(());
+    }
+
+    let safe = normalized.replace('"', "");
+    Command::new("explorer.exe")
+        .raw_arg(format!("/select,\"{safe}\""))
+        .spawn()
+        .map_err(|e| format!("Failed to reveal in explorer: {e}"))?;
     Ok(())
 }
 

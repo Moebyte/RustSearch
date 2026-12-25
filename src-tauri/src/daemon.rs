@@ -1221,9 +1221,7 @@ fn handle_ipc_command(
                     actions::shell_open(&path, "runas")?;
                 }
                 "reveal" => {
-                    let _ = Command::new("explorer.exe")
-                        .arg(format!("/select,\"{path}\""))
-                        .spawn();
+                    actions::reveal_in_explorer(&path)?;
                 }
                 "open_terminal" => {
                     actions::open_terminal_in_dir(&path, is_dir)?;
@@ -1310,9 +1308,7 @@ fn handle_ipc_command(
             }
 
             if reveal_in_explorer {
-                let _ = Command::new("explorer.exe")
-                    .arg(format!("/select,\"{path}\""))
-                    .spawn();
+                actions::reveal_in_explorer(&path)?;
             } else {
                 actions::shell_open(&path, "open")?;
             }
